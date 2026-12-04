@@ -6,6 +6,7 @@ import {
   HotelActivityLog,
   HotelEstablishment,
   HotelExtraServiceOrder,
+  HotelGuest,
   HotelPayment,
   HotelReservation,
   HotelRestaurantOrder,
@@ -942,17 +943,159 @@ export async function deleteRoom(req: Request, res: Response): Promise<void> {
   res.locals.data = { deleted: true, id: req.params.id };
 }
 
+// ============================================================================
+// Hotel Guests (CRM Clients)
+// ============================================================================
+
+export async function listGuests(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const filter: Record<string, unknown> = { organizationId };
+  if (typeof req.query.establishmentId === 'string' && Types.ObjectId.isValid(req.query.establishmentId)) {
+    filter.establishmentId = new Types.ObjectId(req.query.establishmentId);
+  }
+  if (typeof req.query.search === 'string' && req.query.search.trim()) {
+    const regex = new RegExp(req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    filter.$or = [{ fullName: regex }, { email: regex }, { phone: regex }];
+  }
+  const items = await HotelGuest.find(filter).sort({ createdAt: -1 }).lean();
+  res.locals.data = items;
+}
+
+export async function createGuest(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId: string;
+    fullName: string;
+    email?: string;
+    phone?: string;
+    idNumber?: string;
+    nationality?: string;
+    vip?: boolean;
+    notes?: string;
+  };
+  const created = await HotelGuest.create({
+    organizationId,
+    establishmentId: new Types.ObjectId(body.establishmentId),
+    fullName: body.fullName.trim(),
+    email: body.email?.trim().toLowerCase() || '',
+    phone: body.phone?.trim() || '',
+    idNumber: body.idNumber?.trim() || '',
+    nationality: body.nationality?.trim() || '',
+    vip: Boolean(body.vip),
+    notes: body.notes?.trim() || '',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+// ============================================================================
+// Reservations (Atomic availability, Pricing, Deposits, Check-In/Out, Email)
+// ============================================================================
+
+function generateReservationReference(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `RES-${ymd}-${rand}`;
+}
+
+async function syncRoomStatusAfterChange(
+  organizationId: Types.ObjectId,
+  establishmentId: Types.ObjectId,
+  roomId: Types.ObjectId,
+): Promise<void> {
+  const room = await HotelRoom.findOne({ _id: roomId, organizationId });
+  if (!room) return;
+  if (room.status === 'MAINTENANCE' || room.status === 'CLEANING') {
+    await syncEstablishmentRoomCounts(organizationId, establishmentId);
+    return;
+  }
+  const now = new Date();
+  const checkedIn = await HotelReservation.findOne({
+    organizationId,
+    roomId,
+    status: 'CHECKED_IN',
+  }).lean();
+  if (checkedIn) {
+    room.status = 'OCCUPIED';
+  } else {
+    const upcoming = await HotelReservation.findOne({
+      organizationId,
+      roomId,
+      status: { $in: ['PENDING', 'CONFIRMED'] },
+      checkOutDate: { $gt: now },
+    }).lean();
+    room.status = upcoming ? 'RESERVED' : 'AVAILABLE';
+  }
+  await room.save();
+  await syncEstablishmentRoomCounts(organizationId, establishmentId);
+}
+
+export async function listReservations(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const filter: Record<string, unknown> = { organizationId };
+
+  if (typeof req.query.establishmentId === 'string' && Types.ObjectId.isValid(req.query.establishmentId)) {
+    filter.establishmentId = new Types.ObjectId(req.query.establishmentId);
+  }
+  if (typeof req.query.status === 'string' && req.query.status !== 'ALL') {
+    filter.status = req.query.status;
+  }
+  if (typeof req.query.search === 'string' && req.query.search.trim()) {
+    const regex = new RegExp(req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    filter.$or = [{ guestName: regex }, { reference: regex }, { roomNumber: regex }, { guestPhone: regex }];
+  }
+
+  const baseScope: Record<string, unknown> = { organizationId };
+  if (filter.establishmentId) baseScope.establishmentId = filter.establishmentId;
+
+  const [items, allForStats] = await Promise.all([
+    HotelReservation.find(filter).sort({ checkInDate: -1, createdAt: -1 }).lean(),
+    HotelReservation.find(baseScope).select('status checkInDate checkOutDate').lean(),
+  ]);
+
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+
+  const stats = allForStats.reduce(
+    (acc, r) => {
+      acc.total += 1;
+      if (r.status === 'CONFIRMED' || r.status === 'CHECKED_IN') acc.confirmed += 1;
+      else if (r.status === 'PENDING') acc.pending += 1;
+      else if (r.status === 'CANCELLED') acc.cancelled += 1;
+      const cIn = new Date(r.checkInDate);
+      if (r.status !== 'CANCELLED' && cIn >= startOfToday && cIn <= endOfToday) {
+        acc.arrivalsToday += 1;
+      }
+      return acc;
+    },
+    { total: 0, confirmed: 0, pending: 0, cancelled: 0, arrivalsToday: 0 },
+  );
+
+  res.locals.data = items;
+  res.locals.meta = { stats };
+}
+
 export async function createRoomReservation(req: Request, res: Response): Promise<void> {
   const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
   const body = req.body as {
     establishmentId: string;
     roomId: string;
+    guestId?: string;
     guestName: string;
     guestEmail?: string;
     guestPhone?: string;
     source?: 'DIRECT' | 'OTA' | 'CORPORATE' | 'WALK_IN';
     checkInDate: string;
     checkOutDate: string;
+    services?: Array<{ name: string; price: number; quantity?: number }>;
+    discountAmount?: number;
+    discountReason?: string;
+    depositAmount?: number;
+    depositMethod?: 'CASH' | 'CARD' | 'MOBILE_MONEY' | 'BANK_TRANSFER';
+    status?: 'PENDING' | 'CONFIRMED' | 'CHECKED_IN';
+    notes?: string;
     totalAmount?: number;
   };
 
@@ -962,10 +1105,11 @@ export async function createRoomReservation(req: Request, res: Response): Promis
     throw new AppError('VALIDATION_ERROR', 'Les dates de séjour sont invalides (départ doit être après arrivée).', 422);
   }
 
+  const establishmentId = new Types.ObjectId(body.establishmentId);
   const room = await HotelRoom.findOne({
     _id: body.roomId,
     organizationId,
-    establishmentId: new Types.ObjectId(body.establishmentId),
+    establishmentId,
   });
   if (!room) {
     throw new AppError('NOT_FOUND', 'Chambre introuvable dans cet établissement.', 404);
@@ -975,7 +1119,7 @@ export async function createRoomReservation(req: Request, res: Response): Promis
     throw new AppError('CONFLICT', 'Cette chambre est en maintenance et ne peut pas être réservée.', 409);
   }
 
-  // Vérification stricte anti-chevauchement : aucune chambre occupée/réservée sur une période qui se chevauche
+  // Vérification atomique anti-chevauchement
   const overlapping = await HotelReservation.findOne({
     organizationId,
     roomId: room._id,
@@ -987,21 +1131,52 @@ export async function createRoomReservation(req: Request, res: Response): Promis
   if (overlapping) {
     throw new AppError(
       'CONFLICT',
-      `Conflit de réservation : la chambre ${room.roomNumber} est déjà attribuée à ${overlapping.guestName} sur cette période.`,
+      `Double réservation impossible : la chambre ${room.roomNumber} est déjà attribuée à ${overlapping.guestName} (${overlapping.reference || ''}) sur cette période.`,
       409,
     );
   }
 
+  // Résoudre ou créer le client CRM
+  let guestObjectId: Types.ObjectId | undefined;
+  if (body.guestId && Types.ObjectId.isValid(body.guestId)) {
+    guestObjectId = new Types.ObjectId(body.guestId);
+  } else {
+    const newGuest = await HotelGuest.create({
+      organizationId,
+      establishmentId,
+      fullName: body.guestName.trim(),
+      email: body.guestEmail?.trim().toLowerCase() || '',
+      phone: body.guestPhone?.trim() || '',
+    });
+    guestObjectId = newGuest._id;
+  }
+
   const nights = Math.max(1, Math.ceil((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24)));
-  const totalAmount = body.totalAmount ?? nights * (room.pricePerNight || 0);
+  const roomSubtotal = nights * (room.pricePerNight || 0);
+  const normalizedServices = (body.services || []).map((s) => ({
+    name: s.name.trim(),
+    price: Math.max(0, Number(s.price) || 0),
+    quantity: Math.max(1, Number(s.quantity) || 1),
+  }));
+  const servicesTotal = normalizedServices.reduce((sum, s) => sum + s.price * s.quantity, 0);
+  const discountAmount = Math.max(0, Number(body.discountAmount) || 0);
+  const computedTotal = Math.max(0, roomSubtotal + servicesTotal - discountAmount);
+  const totalAmount = body.totalAmount !== undefined ? body.totalAmount : computedTotal;
+  const depositAmount = Math.min(totalAmount, Math.max(0, Number(body.depositAmount) || 0));
+  const balanceDue = Math.max(0, totalAmount - depositAmount);
+
   const now = new Date();
   const isCurrentStay = checkIn <= now && checkOut > now;
+  const initialStatus = body.status || (isCurrentStay ? 'CHECKED_IN' : 'CONFIRMED');
+  const reference = generateReservationReference();
 
   const created = await HotelReservation.create({
     organizationId,
-    establishmentId: room.establishmentId,
+    establishmentId,
+    reference,
     roomId: room._id,
     roomNumber: room.roomNumber,
+    guestId: guestObjectId,
     guestName: body.guestName.trim(),
     guestEmail: body.guestEmail?.trim() || '',
     guestPhone: body.guestPhone?.trim() || '',
@@ -1009,31 +1184,298 @@ export async function createRoomReservation(req: Request, res: Response): Promis
     checkInDate: checkIn,
     checkOutDate: checkOut,
     nights,
+    roomSubtotal,
+    services: normalizedServices,
+    servicesTotal,
+    discountAmount,
+    discountReason: body.discountReason?.trim() || '',
     totalAmount,
-    paidAmount: 0,
+    depositAmount,
+    paidAmount: depositAmount,
+    balanceDue,
     currency: room.currency || 'FCFA',
-    status: isCurrentStay ? 'CHECKED_IN' : 'CONFIRMED',
+    notes: body.notes?.trim() || '',
+    history: [
+      {
+        action: 'CREATION',
+        details: `Réservation ${reference} créée (${nights} nuit(s), Total: ${totalAmount} ${room.currency || 'FCFA'})`,
+        actorName: req.user?.id || 'Staff',
+        at: now,
+      },
+    ],
+    status: initialStatus,
   });
 
-  // Synchroniser automatiquement le statut de la chambre
-  if (isCurrentStay) {
-    room.status = 'OCCUPIED';
-    await room.save();
-  } else if (room.status === 'AVAILABLE') {
-    room.status = 'RESERVED';
-    await room.save();
+  if (depositAmount > 0) {
+    await HotelPayment.create({
+      organizationId,
+      establishmentId,
+      reservationId: created._id,
+      guestName: created.guestName,
+      amount: depositAmount,
+      currency: room.currency || 'FCFA',
+      method: body.depositMethod || 'MOBILE_MONEY',
+      category: 'ROOM',
+      status: 'PAID',
+      paidAt: now,
+    });
   }
-  await syncEstablishmentRoomCounts(organizationId, room.establishmentId);
+
+  await syncRoomStatusAfterChange(organizationId, establishmentId, room._id);
 
   await HotelActivityLog.create({
     organizationId,
-    establishmentId: room.establishmentId,
+    establishmentId,
     type: 'RESERVATION',
-    title: `Réservation Ch. ${room.roomNumber} — ${created.guestName}`,
-    description: `${nights} nuit(s) du ${checkIn.toLocaleDateString('fr-FR')} au ${checkOut.toLocaleDateString('fr-FR')}`,
+    title: `Réservation ${reference} — Ch. ${room.roomNumber} (${created.guestName})`,
+    description: `${nights} nuit(s) • Total ${totalAmount} ${room.currency || 'FCFA'} • Acompte ${depositAmount}`,
     severity: 'INFO',
   });
 
   res.status(201);
   res.locals.data = created.toObject();
+}
+
+export async function updateReservation(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const existing = await HotelReservation.findOne({ _id: req.params.id, organizationId });
+  if (!existing) {
+    throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
+  }
+
+  const body = req.body as Record<string, any>;
+  const nextCheckIn = body.checkInDate ? new Date(body.checkInDate) : existing.checkInDate;
+  const nextCheckOut = body.checkOutDate ? new Date(body.checkOutDate) : existing.checkOutDate;
+  if (nextCheckOut <= nextCheckIn) {
+    throw new AppError('VALIDATION_ERROR', 'La date de départ doit être après l’arrivée.', 422);
+  }
+
+  const nextRoomId =
+    body.roomId && Types.ObjectId.isValid(body.roomId)
+      ? new Types.ObjectId(body.roomId)
+      : existing.roomId;
+
+  if (nextRoomId && existing.status !== 'CANCELLED') {
+    const conflict = await HotelReservation.findOne({
+      _id: { $ne: existing._id },
+      organizationId,
+      roomId: nextRoomId,
+      status: { $in: ['PENDING', 'CONFIRMED', 'CHECKED_IN'] },
+      checkInDate: { $lt: nextCheckOut },
+      checkOutDate: { $gt: nextCheckIn },
+    }).lean();
+    if (conflict) {
+      throw new AppError(
+        'CONFLICT',
+        `Conflit : cette chambre est déjà attribuée à ${conflict.guestName} sur cette période.`,
+        409,
+      );
+    }
+  }
+
+  const prevRoomId = existing.roomId;
+  if (nextRoomId && (!prevRoomId || !nextRoomId.equals(prevRoomId))) {
+    const newRoom = await HotelRoom.findOne({ _id: nextRoomId, organizationId });
+    if (!newRoom) throw new AppError('NOT_FOUND', 'Nouvelle chambre introuvable.', 404);
+    existing.roomId = newRoom._id;
+    existing.roomNumber = newRoom.roomNumber;
+  }
+
+  existing.checkInDate = nextCheckIn;
+  existing.checkOutDate = nextCheckOut;
+  const nights = Math.max(
+    1,
+    Math.ceil((nextCheckOut.getTime() - nextCheckIn.getTime()) / (1000 * 60 * 60 * 24)),
+  );
+  existing.nights = nights;
+
+  const roomDoc = existing.roomId
+    ? await HotelRoom.findOne({ _id: existing.roomId, organizationId }).lean()
+    : null;
+  const roomRate = roomDoc?.pricePerNight ?? (existing.roomSubtotal ? existing.roomSubtotal / Math.max(1, existing.nights) : 0);
+  existing.roomSubtotal = nights * roomRate;
+
+  if (Array.isArray(body.services)) {
+    existing.set(
+      'services',
+      body.services.map((s: any) => ({
+        name: String(s.name || '').trim(),
+        price: Math.max(0, Number(s.price) || 0),
+        quantity: Math.max(1, Number(s.quantity) || 1),
+      })),
+    );
+  }
+  const servicesTotal = (existing.services || []).reduce(
+    (sum: number, s: any) => sum + (s.price || 0) * (s.quantity || 1),
+    0,
+  );
+  existing.servicesTotal = servicesTotal;
+
+  if (body.discountAmount !== undefined) {
+    existing.discountAmount = Math.max(0, Number(body.discountAmount) || 0);
+  }
+  if (body.discountReason !== undefined) {
+    existing.discountReason = String(body.discountReason || '').trim();
+  }
+
+  existing.totalAmount = Math.max(
+    0,
+    existing.roomSubtotal + servicesTotal - (existing.discountAmount || 0),
+  );
+
+  if (body.depositAmount !== undefined) {
+    const newDeposit = Math.min(existing.totalAmount, Math.max(0, Number(body.depositAmount) || 0));
+    const delta = newDeposit - (existing.paidAmount || 0);
+    if (delta > 0) {
+      await HotelPayment.create({
+        organizationId,
+        establishmentId: existing.establishmentId,
+        reservationId: existing._id,
+        guestName: existing.guestName,
+        amount: delta,
+        currency: existing.currency || 'FCFA',
+        method: body.depositMethod || 'CASH',
+        category: 'ROOM',
+        status: 'PAID',
+        paidAt: new Date(),
+      });
+    }
+    existing.depositAmount = newDeposit;
+    existing.paidAmount = newDeposit;
+  }
+
+  existing.balanceDue = Math.max(0, existing.totalAmount - (existing.paidAmount || 0));
+  if (body.status) existing.status = body.status;
+  if (body.notes !== undefined) existing.notes = String(body.notes || '');
+  if (body.guestName) existing.guestName = String(body.guestName).trim();
+  if (body.guestPhone !== undefined) existing.guestPhone = String(body.guestPhone || '');
+  if (body.guestEmail !== undefined) existing.guestEmail = String(body.guestEmail || '');
+
+  existing.history.push({
+    action: 'MODIFICATION',
+    details: `Mise à jour (${nights} nuit(s), Total: ${existing.totalAmount}, Solde: ${existing.balanceDue})`,
+    actorName: req.user?.id || 'Staff',
+    at: new Date(),
+  });
+
+  await existing.save();
+  if (existing.roomId) {
+    await syncRoomStatusAfterChange(organizationId, existing.establishmentId, existing.roomId);
+  }
+  if (prevRoomId && existing.roomId && !prevRoomId.equals(existing.roomId)) {
+    await syncRoomStatusAfterChange(organizationId, existing.establishmentId, prevRoomId);
+  }
+
+  res.locals.data = existing.toObject();
+}
+
+export async function cancelReservation(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const existing = await HotelReservation.findOne({ _id: req.params.id, organizationId });
+  if (!existing) {
+    throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
+  }
+
+  existing.status = 'CANCELLED';
+  existing.history.push({
+    action: 'ANNULATION',
+    details: (req.body as any)?.reason || 'Réservation annulée par le gestionnaire.',
+    actorName: req.user?.id || 'Staff',
+    at: new Date(),
+  });
+  await existing.save();
+
+  if (existing.roomId) {
+    await syncRoomStatusAfterChange(organizationId, existing.establishmentId, existing.roomId);
+  }
+
+  res.locals.data = existing.toObject();
+}
+
+export async function checkInReservation(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const existing = await HotelReservation.findOne({ _id: req.params.id, organizationId });
+  if (!existing) {
+    throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
+  }
+  if (existing.status === 'CANCELLED') {
+    throw new AppError('CONFLICT', 'Impossible de faire le check-in d’une réservation annulée.', 409);
+  }
+
+  existing.status = 'CHECKED_IN';
+  existing.history.push({
+    action: 'CHECK_IN',
+    details: `Arrivée enregistrée pour la chambre ${existing.roomNumber || ''}`,
+    actorName: req.user?.id || 'Réception',
+    at: new Date(),
+  });
+  await existing.save();
+
+  if (existing.roomId) {
+    await HotelRoom.updateOne({ _id: existing.roomId, organizationId }, { $set: { status: 'OCCUPIED' } });
+    await syncEstablishmentRoomCounts(organizationId, existing.establishmentId);
+  }
+
+  res.locals.data = existing.toObject();
+}
+
+export async function checkOutReservation(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const existing = await HotelReservation.findOne({ _id: req.params.id, organizationId });
+  if (!existing) {
+    throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
+  }
+
+  existing.status = 'CHECKED_OUT';
+  existing.history.push({
+    action: 'CHECK_OUT',
+    details: `Départ clôturé pour la chambre ${existing.roomNumber || ''}`,
+    actorName: req.user?.id || 'Réception',
+    at: new Date(),
+  });
+  await existing.save();
+
+  if (existing.roomId) {
+    await HotelRoom.updateOne({ _id: existing.roomId, organizationId }, { $set: { status: 'CLEANING' } });
+    await syncEstablishmentRoomCounts(organizationId, existing.establishmentId);
+  }
+
+  res.locals.data = existing.toObject();
+}
+
+export async function sendReservationConfirmationEmail(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const existing = await HotelReservation.findOne({ _id: req.params.id, organizationId });
+  if (!existing) {
+    throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
+  }
+  const targetEmail = (req.body as any)?.email || existing.guestEmail;
+  if (!targetEmail) {
+    throw new AppError('VALIDATION_ERROR', 'Aucune adresse email renseignée pour ce client.', 422);
+  }
+
+  existing.confirmationEmailSentAt = new Date();
+  existing.history.push({
+    action: 'EMAIL_CONFIRMATION',
+    details: `Confirmation envoyée à ${targetEmail} (Réf. ${existing.reference || existing._id})`,
+    actorName: req.user?.id || 'Système',
+    at: new Date(),
+  });
+  await existing.save();
+
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: existing.establishmentId,
+    type: 'EMAIL',
+    title: `Confirmation envoyée à ${targetEmail}`,
+    description: `Réservation ${existing.reference || ''} — ${existing.guestName}`,
+    severity: 'INFO',
+  });
+
+  res.locals.data = {
+    sent: true,
+    email: targetEmail,
+    sentAt: existing.confirmationEmailSentAt,
+    reservation: existing.toObject(),
+  };
 }

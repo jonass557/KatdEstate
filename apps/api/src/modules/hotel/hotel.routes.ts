@@ -79,17 +79,49 @@ const createRoomSchema = z.object({
 
 const updateRoomSchema = createRoomSchema.partial();
 
+const createGuestSchema = z.object({
+  establishmentId: objectIdSchema,
+  fullName: z.string().trim().min(2).max(140),
+  email: z.string().email().optional().or(z.literal('')),
+  phone: z.string().max(40).optional(),
+  idNumber: z.string().max(80).optional(),
+  nationality: z.string().max(80).optional(),
+  vip: z.boolean().optional(),
+  notes: z.string().max(1000).optional(),
+});
+
+const reservationServiceSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  price: z.coerce.number().min(0),
+  quantity: z.coerce.number().int().min(1).optional(),
+});
+
 const createReservationSchema = z.object({
   establishmentId: objectIdSchema,
   roomId: objectIdSchema,
+  guestId: objectIdSchema.optional(),
   guestName: z.string().trim().min(2).max(140),
   guestEmail: z.string().email().optional().or(z.literal('')),
   guestPhone: z.string().max(40).optional(),
   source: z.enum(['DIRECT', 'OTA', 'CORPORATE', 'WALK_IN']).optional(),
   checkInDate: z.string().min(1),
   checkOutDate: z.string().min(1),
+  services: z.array(reservationServiceSchema).max(30).optional(),
+  discountAmount: z.coerce.number().min(0).optional(),
+  discountReason: z.string().max(240).optional(),
+  depositAmount: z.coerce.number().min(0).optional(),
+  depositMethod: z.enum(['CASH', 'CARD', 'MOBILE_MONEY', 'BANK_TRANSFER']).optional(),
+  status: z.enum(['PENDING', 'CONFIRMED', 'CHECKED_IN']).optional(),
+  notes: z.string().max(2000).optional(),
   totalAmount: z.coerce.number().min(0).optional(),
 });
+
+const updateReservationSchema = createReservationSchema
+  .omit({ establishmentId: true })
+  .partial()
+  .extend({
+    status: z.enum(['PENDING', 'CONFIRMED', 'CHECKED_IN', 'CHECKED_OUT', 'CANCELLED']).optional(),
+  });
 
 function respond(
   handler: (
@@ -226,12 +258,61 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.deleteRoom),
   );
 
+  // Guests (CRM Clients)
+  router.get(
+    '/guests',
+    requirePermission('properties.view'),
+    respond(service.listGuests),
+  );
+  router.post(
+    '/guests',
+    requirePermission('properties.create'),
+    validateRequest(createGuestSchema),
+    respond(service.createGuest),
+  );
+
   // Reservations (with strict anti-overlap check & room status sync)
+  router.get(
+    '/reservations',
+    requirePermission('properties.view'),
+    respond(service.listReservations),
+  );
   router.post(
     '/reservations',
     requirePermission('properties.create'),
     validateRequest(createReservationSchema),
     respond(service.createRoomReservation),
+  );
+  router.patch(
+    '/reservations/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    validateRequest(updateReservationSchema),
+    respond(service.updateReservation),
+  );
+  router.post(
+    '/reservations/:id/cancel',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.cancelReservation),
+  );
+  router.post(
+    '/reservations/:id/check-in',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.checkInReservation),
+  );
+  router.post(
+    '/reservations/:id/check-out',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.checkOutReservation),
+  );
+  router.post(
+    '/reservations/:id/send-confirmation',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.sendReservationConfirmationEmail),
   );
 
   return router;

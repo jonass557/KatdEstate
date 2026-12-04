@@ -21,6 +21,7 @@ import { Badge } from '../components/ui/badge';
 import { EstablishmentsManager } from '../components/hotel/EstablishmentsManager';
 import { HotelOverviewDashboard } from '../components/hotel/HotelOverviewDashboard';
 import { RoomsManager } from '../components/hotel/RoomsManager';
+import { ReservationsManager } from '../components/hotel/ReservationsManager';
 
 const HOTEL_MODULES: Record<
   string,
@@ -133,6 +134,8 @@ export function HotelModulePage() {
         <EstablishmentsManager />
       ) : module === 'rooms' ? (
         <RoomsManager />
+      ) : module === 'reservations' ? (
+        <ReservationsManager />
       ) : (
         <Card className="border-border">
           <CardContent className="p-8 text-center space-y-4">

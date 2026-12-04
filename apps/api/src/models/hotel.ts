@@ -146,12 +146,53 @@ export const HotelRoom =
   (models.HotelRoom as Model<HotelRoomDocument>) ??
   model<HotelRoomDocument>('HotelRoom', hotelRoomSchema);
 
+const hotelGuestSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    fullName: { type: String, required: true, trim: true, maxlength: 140 },
+    email: { type: String, trim: true, lowercase: true, maxlength: 160, default: '' },
+    phone: { type: String, trim: true, maxlength: 40, default: '' },
+    idNumber: { type: String, trim: true, maxlength: 80, default: '' },
+    nationality: { type: String, trim: true, maxlength: 80, default: '' },
+    vip: { type: Boolean, default: false },
+    notes: { type: String, trim: true, maxlength: 1000, default: '' },
+  },
+  { timestamps: true },
+);
+
+export type HotelGuestDocument = InferSchemaType<typeof hotelGuestSchema> & { _id: Types.ObjectId };
+export const HotelGuest =
+  (models.HotelGuest as Model<HotelGuestDocument>) ??
+  model<HotelGuestDocument>('HotelGuest', hotelGuestSchema);
+
+const reservationServiceSubSchema = new Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    price: { type: Number, min: 0, required: true },
+    quantity: { type: Number, min: 1, default: 1 },
+  },
+  { _id: false },
+);
+
+const reservationHistorySubSchema = new Schema(
+  {
+    action: { type: String, required: true },
+    details: { type: String, default: '' },
+    actorName: { type: String, default: 'Système' },
+    at: { type: Date, default: () => new Date() },
+  },
+  { _id: false },
+);
+
 const hotelReservationSchema = new Schema(
   {
     organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    reference: { type: String, trim: true, index: true },
     roomId: { type: Schema.Types.ObjectId, ref: 'HotelRoom' },
     roomNumber: { type: String, trim: true },
+    guestId: { type: Schema.Types.ObjectId, ref: 'HotelGuest' },
     guestName: { type: String, required: true, trim: true },
     guestEmail: { type: String, trim: true, lowercase: true },
     guestPhone: { type: String, trim: true },
@@ -163,9 +204,19 @@ const hotelReservationSchema = new Schema(
     checkInDate: { type: Date, required: true, index: true },
     checkOutDate: { type: Date, required: true, index: true },
     nights: { type: Number, min: 1, default: 1 },
+    roomSubtotal: { type: Number, min: 0, default: 0 },
+    services: { type: [reservationServiceSubSchema], default: [] },
+    servicesTotal: { type: Number, min: 0, default: 0 },
+    discountAmount: { type: Number, min: 0, default: 0 },
+    discountReason: { type: String, trim: true, default: '' },
     totalAmount: { type: Number, min: 0, default: 0 },
+    depositAmount: { type: Number, min: 0, default: 0 },
     paidAmount: { type: Number, min: 0, default: 0 },
+    balanceDue: { type: Number, min: 0, default: 0 },
     currency: { type: String, default: 'FCFA' },
+    notes: { type: String, trim: true, maxlength: 2000, default: '' },
+    confirmationEmailSentAt: { type: Date },
+    history: { type: [reservationHistorySubSchema], default: [] },
     status: {
       type: String,
       enum: ['PENDING', 'CONFIRMED', 'CHECKED_IN', 'CHECKED_OUT', 'CANCELLED'],

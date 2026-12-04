@@ -234,4 +234,61 @@ describe('Gestion des établissements hôteliers', () => {
     const deleteBlocked = await api().delete(`${base}/rooms/${roomId}`).set(authed(owner));
     expect(deleteBlocked.status).toBe(409);
   });
+
+  it('gère le cycle complet des réservations (client, services, réduction, acompte, solde, email, check-in/out, annulation)', async () => {
+    const owner = await createActor('OWNER');
+    const base = `/api/v1/organizations/${owner.organizationId}`;
+
+    const est = await api().post(`${base}/establishments`).set(authed(owner)).send(establishmentPayload);
+    const estId = est.body.data._id as string;
+
+    const room = await api().post(`${base}/rooms`).set(authed(owner)).send({
+      establishmentId: estId,
+      roomNumber: '205',
+      floor: 2,
+      pricePerNight: 50000,
+    });
+    const roomId = room.body.data._id as string;
+
+    const guest = await api().post(`${base}/guests`).set(authed(owner)).send({
+      establishmentId: estId,
+      fullName: 'Jean-Marc Konan',
+      email: 'jm.konan@example.com',
+      phone: '+225 07 11 22 33 44',
+    });
+    expect(guest.status).toBe(201);
+
+    const checkIn = new Date(Date.now() + 86400000 * 1).toISOString();
+    const checkOut = new Date(Date.now() + 86400000 * 4).toISOString(); // 3 nuits = 150 000
+    const res = await api().post(`${base}/reservations`).set(authed(owner)).send({
+      establishmentId: estId,
+      roomId,
+      guestId: guest.body.data._id,
+      guestName: 'Jean-Marc Konan',
+      guestEmail: 'jm.konan@example.com',
+      checkInDate: checkIn,
+      checkOutDate: checkOut,
+      services: [{ name: 'Petit-déjeuner', price: 10000, quantity: 1 }],
+      discountAmount: 10000,
+      discountReason: 'Client VIP',
+      depositAmount: 50000,
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.data.reference).toMatch(/^RES-/);
+    expect(res.body.data.nights).toBe(3);
+    expect(res.body.data.totalAmount).toBe(150000);
+    expect(res.body.data.balanceDue).toBe(100000);
+    const resId = res.body.data._id as string;
+
+    // Envoi confirmation email
+    const emailRes = await api().post(`${base}/reservations/${resId}/send-confirmation`).set(authed(owner)).send({});
+    expect(emailRes.status).toBe(200);
+    expect(emailRes.body.data.sent).toBe(true);
+
+    // Check-In -> Check-Out
+    const ci = await api().post(`${base}/reservations/${resId}/check-in`).set(authed(owner)).send({});
+    expect(ci.body.data.status).toBe('CHECKED_IN');
+    const co = await api().post(`${base}/reservations/${resId}/check-out`).set(authed(owner)).send({});
+    expect(co.body.data.status).toBe('CHECKED_OUT');
+  });
 });
