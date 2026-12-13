@@ -429,19 +429,142 @@ export const HotelPayment =
   (models.HotelPayment as Model<HotelPaymentDocument>) ??
   model<HotelPaymentDocument>('HotelPayment', hotelPaymentSchema);
 
+const hotelStockItemSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    name: { type: String, required: true, trim: true },
+    category: { type: String, default: 'KITCHEN', trim: true },
+    unit: { type: String, default: 'unité', trim: true },
+    quantity: { type: Number, min: 0, default: 0 },
+    minThreshold: { type: Number, min: 0, default: 5 },
+    unitCost: { type: Number, min: 0, default: 0 },
+    currency: { type: String, default: 'FCFA' },
+  },
+  { timestamps: true },
+);
+
+export type HotelStockItemDocument = InferSchemaType<typeof hotelStockItemSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelStockItem =
+  (models.HotelStockItem as Model<HotelStockItemDocument>) ??
+  model<HotelStockItemDocument>('HotelStockItem', hotelStockItemSchema);
+
+const hotelMenuCategorySchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    name: { type: String, required: true, trim: true, maxlength: 80 },
+    kind: { type: String, enum: ['FOOD', 'DRINK'], default: 'FOOD' },
+  },
+  { timestamps: true },
+);
+
+export type HotelMenuCategoryDocument = InferSchemaType<typeof hotelMenuCategorySchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelMenuCategory =
+  (models.HotelMenuCategory as Model<HotelMenuCategoryDocument>) ??
+  model<HotelMenuCategoryDocument>('HotelMenuCategory', hotelMenuCategorySchema);
+
+const menuIngredientSubSchema = new Schema(
+  {
+    stockItemId: { type: Schema.Types.ObjectId, ref: 'HotelStockItem', required: true },
+    stockItemName: { type: String, default: '' },
+    quantityUsed: { type: Number, min: 0.01, default: 1 },
+  },
+  { _id: false },
+);
+
+const hotelMenuItemSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    categoryId: { type: Schema.Types.ObjectId, ref: 'HotelMenuCategory' },
+    categoryName: { type: String, default: 'Plats', trim: true },
+    name: { type: String, required: true, trim: true, maxlength: 140 },
+    description: { type: String, trim: true, maxlength: 500, default: '' },
+    kind: { type: String, enum: ['DISH', 'DRINK'], default: 'DISH' },
+    price: { type: Number, min: 0, required: true },
+    currency: { type: String, default: 'FCFA' },
+    photoUrl: { type: String, default: '' },
+    photoPublicId: { type: String, default: '' },
+    available: { type: Boolean, default: true },
+    ingredients: { type: [menuIngredientSubSchema], default: [] },
+  },
+  { timestamps: true },
+);
+
+export type HotelMenuItemDocument = InferSchemaType<typeof hotelMenuItemSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelMenuItem =
+  (models.HotelMenuItem as Model<HotelMenuItemDocument>) ??
+  model<HotelMenuItemDocument>('HotelMenuItem', hotelMenuItemSchema);
+
+const hotelRestaurantTableSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    tableNumber: { type: String, required: true, trim: true },
+    capacity: { type: Number, min: 1, default: 4 },
+    zone: { type: String, default: 'Salle principale', trim: true },
+    status: {
+      type: String,
+      enum: ['FREE', 'OCCUPIED', 'RESERVED'],
+      default: 'FREE',
+    },
+  },
+  { timestamps: true },
+);
+
+export type HotelRestaurantTableDocument = InferSchemaType<typeof hotelRestaurantTableSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelRestaurantTable =
+  (models.HotelRestaurantTable as Model<HotelRestaurantTableDocument>) ??
+  model<HotelRestaurantTableDocument>('HotelRestaurantTable', hotelRestaurantTableSchema);
+
+const restaurantOrderItemSubSchema = new Schema(
+  {
+    menuItemId: { type: Schema.Types.ObjectId, ref: 'HotelMenuItem' },
+    name: { type: String, required: true, trim: true },
+    quantity: { type: Number, min: 1, default: 1 },
+    unitPrice: { type: Number, min: 0, required: true },
+    total: { type: Number, min: 0, required: true },
+  },
+  { _id: false },
+);
+
 const hotelRestaurantOrderSchema = new Schema(
   {
     organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    orderNumber: { type: String, trim: true, index: true },
+    orderType: {
+      type: String,
+      enum: ['DINE_IN', 'ROOM_SERVICE', 'TAKEAWAY'],
+      default: 'DINE_IN',
+    },
     reservationId: { type: Schema.Types.ObjectId, ref: 'HotelReservation' },
     roomNumber: { type: String, trim: true },
+    tableId: { type: Schema.Types.ObjectId, ref: 'HotelRestaurantTable' },
+    tableNumber: { type: String, trim: true },
+    externalCustomerName: { type: String, trim: true, default: '' },
+    externalCustomerPhone: { type: String, trim: true, default: '' },
+    items: { type: [restaurantOrderItemSubSchema], default: [] },
     label: { type: String, trim: true, default: 'Commande Restaurant' },
     totalAmount: { type: Number, min: 0, default: 0 },
     currency: { type: String, default: 'FCFA' },
+    chargedToRoomInvoice: { type: Boolean, default: false },
+    invoiceId: { type: Schema.Types.ObjectId, ref: 'HotelInvoice' },
+    notes: { type: String, trim: true, default: '' },
     status: {
       type: String,
       enum: ['PENDING', 'PREPARING', 'SERVED', 'PAID'],
       default: 'PENDING',
+      index: true,
     },
     orderedAt: { type: Date, default: () => new Date() },
   },

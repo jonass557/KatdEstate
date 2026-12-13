@@ -407,5 +407,73 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.sendReservationConfirmationEmail),
   );
 
+  // ── Restaurant & POS Routes (PROMPT 8) ─────────────────────────
+  router.get(
+    '/restaurant/overview',
+    requirePermission('properties.view'),
+    respond(service.getRestaurantOverview),
+  );
+  router.post(
+    '/restaurant/categories',
+    requirePermission('properties.update'),
+    respond(service.createMenuCategory),
+  );
+  router.delete(
+    '/restaurant/categories/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteMenuCategory),
+  );
+  router.post(
+    '/restaurant/menu-items',
+    requirePermission('properties.update'),
+    respond(service.createMenuItem),
+  );
+  router.patch(
+    '/restaurant/menu-items/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateMenuItem),
+  );
+  router.delete(
+    '/restaurant/menu-items/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteMenuItem),
+  );
+  router.post(
+    '/restaurant/tables',
+    requirePermission('properties.update'),
+    respond(service.createRestaurantTable),
+  );
+  router.patch(
+    '/restaurant/tables/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateRestaurantTable),
+  );
+  router.delete(
+    '/restaurant/tables/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteRestaurantTable),
+  );
+  router.post(
+    '/restaurant/stock-items',
+    requirePermission('properties.update'),
+    respond(service.createStockItem),
+  );
+  router.post(
+    '/restaurant/orders',
+    requirePermission('properties.create'),
+    respond(service.createRestaurantOrder),
+  );
+  router.patch(
+    '/restaurant/orders/:id/status',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateRestaurantOrderStatus),
+  );
+
   return router;
 }

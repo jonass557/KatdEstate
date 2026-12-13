@@ -25,6 +25,7 @@ import { ReservationsManager } from '../components/hotel/ReservationsManager';
 import { GuestsCrmManager } from '../components/hotel/GuestsCrmManager';
 import { ReceptionManager } from '../components/hotel/ReceptionManager';
 import { BillingPaymentsManager } from '../components/hotel/BillingPaymentsManager';
+import { RestaurantManager } from '../components/hotel/RestaurantManager';
 
 const HOTEL_MODULES: Record<
   string,
@@ -145,6 +146,8 @@ export function HotelModulePage() {
         <ReceptionManager />
       ) : module === 'billing' ? (
         <BillingPaymentsManager />
+      ) : module === 'restaurant' ? (
+        <RestaurantManager />
       ) : (
         <Card className="border-border">
           <CardContent className="p-8 text-center space-y-4">

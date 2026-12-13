@@ -10,11 +10,15 @@ import {
   HotelGuest,
   HotelHousekeepingTask,
   HotelInvoice,
+  HotelMenuCategory,
+  HotelMenuItem,
   HotelPayment,
   HotelReservation,
   HotelRestaurantOrder,
+  HotelRestaurantTable,
   HotelRoom,
   HotelRoomCategory,
+  HotelStockItem,
   HotelTaxSettings,
   type HotelEstablishmentStatus,
   type HotelEstablishmentType,
@@ -2538,4 +2542,556 @@ export async function sendInvoiceEmail(req: Request, res: Response): Promise<voi
   invoice.emailSentAt = new Date();
   await invoice.save();
   res.locals.data = { sent: true, email, sentAt: invoice.emailSentAt };
+}
+
+// ─── RESTAURANT & POS HÔTELIER (PROMPT 8) ───────────────────────────────────
+
+function generateRestaurantOrderNumber(): string {
+  const now = new Date();
+  const y = now.getFullYear().toString().slice(-2);
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `CMD-${y}${m}${d}-${rand}`;
+}
+
+export async function getRestaurantOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const estIdParam = req.query.establishmentId as string | undefined;
+
+  const estFilter: Record<string, unknown> = { organizationId, status: { $ne: 'ARCHIVED' } };
+  if (estIdParam && Types.ObjectId.isValid(estIdParam)) {
+    estFilter._id = new Types.ObjectId(estIdParam);
+  }
+  const establishment = await HotelEstablishment.findOne(estFilter).sort({ createdAt: 1 }).lean();
+  const estId = establishment?._id;
+
+  const baseFilter: Record<string, unknown> = { organizationId };
+  if (estId) {
+    baseFilter.establishmentId = estId;
+  }
+
+  const [categories, menuItems, tables, orders, rawStockItems, activeReservations] = await Promise.all([
+    HotelMenuCategory.find(baseFilter).sort({ name: 1 }).lean(),
+    HotelMenuItem.find(baseFilter).sort({ categoryName: 1, name: 1 }).lean(),
+    HotelRestaurantTable.find(baseFilter).sort({ tableNumber: 1 }).lean(),
+    HotelRestaurantOrder.find(baseFilter).sort({ createdAt: -1 }).limit(150).lean(),
+    HotelStockItem.find(baseFilter).sort({ name: 1 }).lean(),
+    HotelReservation.find({
+      organizationId,
+      ...(estId ? { establishmentId: estId } : {}),
+      status: { $in: ['CHECKED_IN', 'CONFIRMED'] },
+    })
+      .select('reference guestName guestId roomNumber establishmentId')
+      .sort({ checkInDate: -1 })
+      .lean(),
+  ]);
+
+  const stockItems = rawStockItems.map((s) => ({
+    ...s,
+    status: s.quantity <= 0 ? 'OUT_OF_STOCK' : s.quantity <= s.minThreshold ? 'LOW_STOCK' : 'IN_STOCK',
+  }));
+
+  const stats = {
+    totalOrders: orders.length,
+    revenue: orders.reduce((s, o) => s + (o.totalAmount || 0), 0),
+    preparingCount: orders.filter((o) => o.status === 'PENDING' || o.status === 'PREPARING').length,
+    completedCount: orders.filter((o) => o.status === 'SERVED' || o.status === 'PAID').length,
+  };
+
+  res.locals.data = {
+    establishment,
+    categories,
+    menuItems,
+    tables,
+    orders,
+    stockItems,
+    activeReservations,
+    stats,
+  };
+}
+
+export async function createMenuCategory(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const { establishmentId, name, kind, type } = req.body as {
+    establishmentId?: string;
+    name: string;
+    kind?: 'FOOD' | 'DRINK';
+    type?: 'FOOD' | 'DRINK';
+  };
+  if (!name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom de la catégorie est requis.', 422);
+  }
+  const estId =
+    establishmentId && Types.ObjectId.isValid(establishmentId)
+      ? new Types.ObjectId(establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const created = await HotelMenuCategory.create({
+    organizationId,
+    establishmentId: estId,
+    name: name.trim(),
+    kind: kind || type || 'FOOD',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function deleteMenuCategory(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const cat = await HotelMenuCategory.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!cat) {
+    throw new AppError('NOT_FOUND', 'Catégorie introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function createMenuItem(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    categoryId?: string;
+    categoryName?: string;
+    kind?: 'DISH' | 'DRINK';
+    type?: 'FOOD' | 'DRINK' | 'DISH';
+    name: string;
+    description?: string;
+    price: number;
+    photoUrl?: string;
+    photoDataUrl?: string;
+    available?: boolean;
+    ingredients?: Array<{
+      stockItemId: string;
+      stockItemName?: string;
+      quantityUsed: number;
+    }>;
+  };
+
+  if (!body.name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom du plat/boisson est requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+
+  let resolvedCategoryName = body.categoryName?.trim() || 'Plats';
+  let resolvedCategoryId: Types.ObjectId | undefined;
+  let resolvedKind: 'DISH' | 'DRINK' =
+    body.kind === 'DRINK' || body.type === 'DRINK' ? 'DRINK' : 'DISH';
+  if (body.categoryId && Types.ObjectId.isValid(body.categoryId)) {
+    const cat = await HotelMenuCategory.findOne({ _id: body.categoryId, organizationId }).lean();
+    if (cat) {
+      resolvedCategoryId = cat._id;
+      resolvedCategoryName = cat.name;
+      resolvedKind = cat.kind === 'DRINK' ? 'DRINK' : 'DISH';
+    }
+  }
+
+  let photoUrl = body.photoUrl?.trim() || '';
+  if (body.photoDataUrl && body.photoDataUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoDataUrl, { folder: 'kadt-hotel-restaurant' });
+    photoUrl = uploaded.secureUrl;
+  }
+
+  const ingredients = (body.ingredients || [])
+    .filter((ing) => ing.stockItemId && Types.ObjectId.isValid(ing.stockItemId) && ing.quantityUsed > 0)
+    .map((ing) => ({
+      stockItemId: new Types.ObjectId(ing.stockItemId),
+      stockItemName: ing.stockItemName || 'Ingrédient',
+      quantityUsed: Number(ing.quantityUsed),
+    }));
+
+  const created = await HotelMenuItem.create({
+    organizationId,
+    establishmentId: estId,
+    categoryId: resolvedCategoryId,
+    categoryName: resolvedCategoryName,
+    kind: resolvedKind,
+    name: body.name.trim(),
+    description: body.description?.trim() || '',
+    price: Math.max(0, Number(body.price) || 0),
+    photoUrl,
+    available: body.available !== false,
+    ingredients,
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateMenuItem(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const item = await HotelMenuItem.findOne({ _id: req.params.id, organizationId });
+  if (!item) {
+    throw new AppError('NOT_FOUND', 'Produit introuvable.', 404);
+  }
+  const body = req.body as Record<string, any>;
+  if (typeof body.name === 'string' && body.name.trim()) item.name = body.name.trim();
+  if (typeof body.description === 'string') item.description = body.description.trim();
+  if (body.price !== undefined) item.price = Math.max(0, Number(body.price) || 0);
+  if (typeof body.available === 'boolean') item.available = body.available;
+  if (body.kind === 'DISH' || body.kind === 'DRINK') item.kind = body.kind;
+  else if (body.type === 'DRINK') item.kind = 'DRINK';
+  else if (body.type === 'FOOD' || body.type === 'DISH') item.kind = 'DISH';
+
+  if (body.categoryId && Types.ObjectId.isValid(body.categoryId)) {
+    const cat = await HotelMenuCategory.findOne({ _id: body.categoryId, organizationId }).lean();
+    if (cat) {
+      item.categoryId = cat._id;
+      item.categoryName = cat.name;
+      item.kind = cat.kind === 'DRINK' ? 'DRINK' : 'DISH';
+    }
+  } else if (typeof body.categoryName === 'string' && body.categoryName.trim()) {
+    item.categoryName = body.categoryName.trim();
+  }
+  if (typeof body.photoDataUrl === 'string' && body.photoDataUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoDataUrl, { folder: 'kadt-hotel-restaurant' });
+    item.photoUrl = uploaded.secureUrl;
+  } else if (typeof body.photoUrl === 'string') {
+    item.photoUrl = body.photoUrl.trim();
+  }
+  if (Array.isArray(body.ingredients)) {
+    item.set(
+      'ingredients',
+      body.ingredients
+        .filter((ing: any) => ing.stockItemId && Types.ObjectId.isValid(ing.stockItemId) && ing.quantityUsed > 0)
+        .map((ing: any) => ({
+          stockItemId: new Types.ObjectId(ing.stockItemId),
+          stockItemName: ing.stockItemName || 'Ingrédient',
+          quantityUsed: Number(ing.quantityUsed),
+        })),
+    );
+  }
+  await item.save();
+  res.locals.data = item.toObject();
+}
+
+export async function deleteMenuItem(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelMenuItem.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Produit introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function createRestaurantTable(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    tableNumber?: string;
+    number?: string;
+    capacity?: number;
+    zone?: string;
+  };
+  const resolvedNumber = (body.tableNumber || body.number || '').trim();
+  if (!resolvedNumber) {
+    throw new AppError('VALIDATION_ERROR', 'Le numéro de table est requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const created = await HotelRestaurantTable.create({
+    organizationId,
+    establishmentId: estId,
+    tableNumber: resolvedNumber,
+    capacity: Math.max(1, Number(body.capacity) || 4),
+    zone: body.zone?.trim() || 'Salle principale',
+    status: 'FREE',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateRestaurantTable(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const table = await HotelRestaurantTable.findOne({ _id: req.params.id, organizationId });
+  if (!table) {
+    throw new AppError('NOT_FOUND', 'Table introuvable.', 404);
+  }
+  const body = req.body as Record<string, any>;
+  const nextNumber = typeof body.tableNumber === 'string' ? body.tableNumber : body.number;
+  if (typeof nextNumber === 'string' && nextNumber.trim()) table.tableNumber = nextNumber.trim();
+  if (body.capacity !== undefined) table.capacity = Math.max(1, Number(body.capacity) || 4);
+  if (typeof body.zone === 'string') table.zone = body.zone.trim() || 'Salle principale';
+  if (['FREE', 'OCCUPIED', 'RESERVED'].includes(body.status)) {
+    table.status = body.status;
+  }
+  await table.save();
+  res.locals.data = table.toObject();
+}
+
+export async function deleteRestaurantTable(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelRestaurantTable.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Table introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function createStockItem(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    name: string;
+    category?: string;
+    unit?: string;
+    quantity?: number;
+    minThreshold?: number;
+    unitCost?: number;
+  };
+  if (!body.name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom de l’article en stock est requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const qty = Math.max(0, Number(body.quantity) || 0);
+  const minT = Math.max(0, Number(body.minThreshold) || 5);
+  const created = await HotelStockItem.create({
+    organizationId,
+    establishmentId: estId,
+    name: body.name.trim(),
+    category: body.category?.trim() || 'KITCHEN',
+    unit: body.unit?.trim() || 'unité',
+    quantity: qty,
+    minThreshold: minT,
+    unitCost: Math.max(0, Number(body.unitCost) || 0),
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function createRestaurantOrder(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    orderType?: 'DINE_IN' | 'ROOM_SERVICE' | 'TAKEAWAY';
+    tableId?: string;
+    reservationId?: string;
+    externalCustomerName?: string;
+    externalCustomerPhone?: string;
+    chargeToRoom?: boolean;
+    notes?: string;
+    items: Array<{
+      menuItemId?: string;
+      name?: string;
+      quantity: number;
+      unitPrice?: number;
+    }>;
+  };
+
+  if (!Array.isArray(body.items) || body.items.length === 0) {
+    throw new AppError('VALIDATION_ERROR', 'La commande doit contenir au moins un article.', 422);
+  }
+
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+
+  const menuItemIds = body.items
+    .map((it) => it.menuItemId)
+    .filter((id): id is string => Boolean(id && Types.ObjectId.isValid(id)))
+    .map((id) => new Types.ObjectId(id));
+  const dbMenuItems = menuItemIds.length
+    ? await HotelMenuItem.find({ _id: { $in: menuItemIds }, organizationId })
+    : [];
+  const menuMap = new Map(dbMenuItems.map((m) => [m._id.toString(), m]));
+
+  const resolvedItems: Array<{
+    menuItemId?: Types.ObjectId;
+    name: string;
+    quantity: number;
+    unitPrice: number;
+    total: number;
+  }> = [];
+
+  for (const raw of body.items) {
+    const qty = Math.max(1, Number(raw.quantity) || 1);
+    const dbItem = raw.menuItemId ? menuMap.get(raw.menuItemId) : undefined;
+    const unitPrice = dbItem ? dbItem.price : Math.max(0, Number(raw.unitPrice) || 0);
+    const name = dbItem ? dbItem.name : raw.name?.trim() || 'Article';
+    resolvedItems.push({
+      ...(dbItem ? { menuItemId: dbItem._id } : {}),
+      name,
+      quantity: qty,
+      unitPrice,
+      total: qty * unitPrice,
+    });
+
+    if (dbItem && Array.isArray(dbItem.ingredients) && dbItem.ingredients.length > 0) {
+      for (const ing of dbItem.ingredients) {
+        const stockDoc = await HotelStockItem.findOne({
+          _id: ing.stockItemId,
+          organizationId,
+        });
+        if (stockDoc) {
+          stockDoc.quantity = Math.max(0, stockDoc.quantity - ing.quantityUsed * qty);
+          await stockDoc.save();
+        }
+      }
+    }
+  }
+
+  const totalAmount = resolvedItems.reduce((s, it) => s + it.total, 0);
+  const itemsCount = resolvedItems.reduce((s, it) => s + it.quantity, 0);
+
+  let tableNumber: string | undefined;
+  let tableObjectId: Types.ObjectId | undefined;
+  if (body.tableId && Types.ObjectId.isValid(body.tableId)) {
+    const table = await HotelRestaurantTable.findOne({ _id: body.tableId, organizationId });
+    if (table) {
+      tableObjectId = table._id;
+      tableNumber = table.tableNumber;
+    }
+  }
+
+  let reservationDoc: any = null;
+  if (body.reservationId && Types.ObjectId.isValid(body.reservationId)) {
+    reservationDoc = await HotelReservation.findOne({ _id: body.reservationId, organizationId });
+  }
+
+  const orderNumber = generateRestaurantOrderNumber();
+  const orderType =
+    body.orderType || (reservationDoc ? 'ROOM_SERVICE' : tableObjectId ? 'DINE_IN' : 'TAKEAWAY');
+
+  let chargedToRoomInvoice = false;
+  let invoiceId: Types.ObjectId | undefined;
+
+  if (body.chargeToRoom && reservationDoc) {
+    let invoice = await HotelInvoice.findOne({
+      organizationId,
+      reservationId: reservationDoc._id,
+      status: { $nin: ['CANCELLED', 'REFUNDED'] },
+    });
+    if (!invoice) {
+      const settings = await HotelTaxSettings.findOne({ organizationId }).lean();
+      const taxRate = settings?.taxRate ?? 18;
+      const taxLabel = settings?.taxLabel ?? 'TVA';
+      const currency = settings?.currency ?? 'FCFA';
+      invoice = new HotelInvoice({
+        organizationId,
+        establishmentId: reservationDoc.establishmentId || estId,
+        reservationId: reservationDoc._id,
+        guestId: reservationDoc.guestId,
+        guestName: reservationDoc.guestName,
+        guestEmail: reservationDoc.guestEmail,
+        invoiceNumber: generateInvoiceNumber(),
+        items: [],
+        subtotal: 0,
+        taxRate,
+        taxLabel,
+        taxAmount: 0,
+        extraChargesTotal: 0,
+        totalAmount: 0,
+        paidAmount: reservationDoc.depositAmount || 0,
+        balanceDue: 0,
+        currency,
+        status: 'UNPAID',
+      });
+    }
+    invoice.items.push({
+      label: `Restaurant #${orderNumber} (${itemsCount} article${itemsCount > 1 ? 's' : ''})`,
+      category: 'RESTAURANT',
+      quantity: 1,
+      unitPrice: totalAmount,
+      total: totalAmount,
+    });
+    invoice.subtotal = invoice.items.reduce((s, i) => s + (i.total || 0), 0);
+    invoice.taxAmount = Math.round((invoice.subtotal * (invoice.taxRate || 0)) / 100);
+    invoice.totalAmount = invoice.subtotal + invoice.taxAmount;
+    invoice.balanceDue = Math.max(0, invoice.totalAmount - (invoice.paidAmount || 0));
+    invoice.status =
+      invoice.paidAmount >= invoice.totalAmount && invoice.totalAmount > 0
+        ? 'PAID'
+        : invoice.paidAmount > 0
+          ? 'PARTIAL'
+          : 'UNPAID';
+    await invoice.save();
+    chargedToRoomInvoice = true;
+    invoiceId = invoice._id;
+  }
+
+  const created = await HotelRestaurantOrder.create({
+    organizationId,
+    establishmentId: estId,
+    orderNumber,
+    orderType,
+    tableId: tableObjectId,
+    tableNumber,
+    reservationId: reservationDoc?._id,
+    roomNumber: reservationDoc?.roomNumber,
+    guestId: reservationDoc?.guestId,
+    guestName: reservationDoc?.guestName || body.externalCustomerName?.trim() || 'Client externe',
+    externalCustomerName: !reservationDoc ? body.externalCustomerName?.trim() || 'Client externe' : '',
+    externalCustomerPhone: body.externalCustomerPhone?.trim() || '',
+    items: resolvedItems,
+    itemsCount,
+    totalAmount,
+    chargedToRoomInvoice,
+    invoiceId,
+    notes: body.notes?.trim() || '',
+    status: 'PENDING',
+  });
+
+  if (tableObjectId) {
+    await HotelRestaurantTable.updateOne(
+      { _id: tableObjectId, organizationId },
+      { $set: { status: 'OCCUPIED' } },
+    );
+  }
+
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: estId,
+    actionType: 'RESTAURANT',
+    title: `Commande ${orderNumber} (${itemsCount} articles)`,
+    description: `${created.guestName || 'Client'} • ${totalAmount.toLocaleString('fr-FR')} FCFA${chargedToRoomInvoice ? ' • Imputée en chambre' : ''}`,
+    amount: totalAmount,
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateRestaurantOrderStatus(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const order = await HotelRestaurantOrder.findOne({ _id: req.params.id, organizationId });
+  if (!order) {
+    throw new AppError('NOT_FOUND', 'Commande introuvable.', 404);
+  }
+  const { status } = req.body as { status: 'PENDING' | 'PREPARING' | 'SERVED' | 'PAID' };
+  if (!['PENDING', 'PREPARING', 'SERVED', 'PAID'].includes(status)) {
+    throw new AppError('VALIDATION_ERROR', 'Statut de commande invalide.', 422);
+  }
+  order.status = status;
+  await order.save();
+
+  if (status === 'PAID' && order.tableId) {
+    await HotelRestaurantTable.updateOne(
+      { _id: order.tableId, organizationId },
+      { $set: { status: 'FREE' } },
+    );
+  }
+
+  res.locals.data = order.toObject();
 }

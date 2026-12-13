@@ -391,4 +391,74 @@ describe('Gestion des établissements hôteliers', () => {
     expect(pdf.status).toBe(200);
     expect(pdf.headers['content-type']).toContain('application/pdf');
   });
+
+  it('gère le POS restaurant, les tables, la cuisine, la déduction de stock et la facture chambre', async () => {
+    const owner = await registerHotelOwner('restaurant-owner@kadt.test');
+
+    const estRes = await api()
+      .post(`${base}/establishments`)
+      .set(authed(owner))
+      .send({ name: 'Hôtel Le Gourmet', type: 'HOTEL', city: 'Abidjan', country: 'CI' });
+    expect(estRes.status).toBe(201);
+    const estId = estRes.body.data._id;
+
+    // Stock ingrédient + catégorie + plat lié
+    const stockRes = await api()
+      .post(`${base}/restaurant/stock-items`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, name: 'Poulet frais', unit: 'kg', quantity: 10, minThreshold: 2 });
+    expect(stockRes.status).toBe(201);
+    const stockId = stockRes.body.data._id;
+
+    const catRes = await api()
+      .post(`${base}/restaurant/categories`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, name: 'Grillades', type: 'FOOD' });
+    expect(catRes.status).toBe(201);
+
+    const itemRes = await api()
+      .post(`${base}/restaurant/menu-items`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        categoryId: catRes.body.data._id,
+        name: 'Poulet Braisé',
+        price: 8500,
+        ingredients: [{ stockItemId: stockId, stockItemName: 'Poulet frais', quantityUsed: 0.5, unit: 'kg' }],
+      });
+    expect(itemRes.status).toBe(201);
+
+    const tableRes = await api()
+      .post(`${base}/restaurant/tables`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, number: 'T1', capacity: 4, zone: 'Terrasse' });
+    expect(tableRes.status).toBe(201);
+
+    // Commande sur table + déduction stock
+    const orderRes = await api()
+      .post(`${base}/restaurant/orders`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        orderType: 'DINE_IN',
+        tableId: tableRes.body.data._id,
+        externalCustomerName: 'Client Externe',
+        items: [{ menuItemId: itemRes.body.data._id, quantity: 2 }],
+      });
+    expect(orderRes.status).toBe(201);
+    expect(orderRes.body.data.totalAmount).toBe(17000);
+
+    // Vérifier statut cuisine + stock déduit
+    const overview = await api().get(`${base}/restaurant/overview?establishmentId=${estId}`).set(authed(owner));
+    expect(overview.status).toBe(200);
+    expect(overview.body.data.stockItems[0].quantity).toBe(9);
+    expect(overview.body.data.tables[0].status).toBe('OCCUPIED');
+
+    const kdsRes = await api()
+      .patch(`${base}/restaurant/orders/${orderRes.body.data._id}/status`)
+      .set(authed(owner))
+      .send({ status: 'PAID' });
+    expect(kdsRes.status).toBe(200);
+    expect(kdsRes.body.data.status).toBe('PAID');
+  });
 });
