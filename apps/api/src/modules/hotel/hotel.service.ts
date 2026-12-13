@@ -947,6 +947,25 @@ export async function deleteRoom(req: Request, res: Response): Promise<void> {
 // Hotel Guests (CRM Clients)
 // ============================================================================
 
+function canAccessSensitiveIdentity(req: Request): boolean {
+  const role = req.organizationContext?.role;
+  if (
+    req.user?.platformRole === 'SUPER_ADMIN' ||
+    role === 'OWNER' ||
+    role === 'ADMIN' ||
+    role === 'PROPERTY_MANAGER'
+  ) {
+    return true;
+  }
+  return Boolean(req.organizationContext?.permissions?.includes('tenants.view'));
+}
+
+function maskIdentityField(val?: string | null): string {
+  if (!val) return '';
+  if (val.length <= 4) return '****';
+  return `${'*'.repeat(val.length - 4)}${val.slice(-4)}`;
+}
+
 export async function listGuests(req: Request, res: Response): Promise<void> {
   const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
   const filter: Record<string, unknown> = { organizationId };
@@ -955,37 +974,298 @@ export async function listGuests(req: Request, res: Response): Promise<void> {
   }
   if (typeof req.query.search === 'string' && req.query.search.trim()) {
     const regex = new RegExp(req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    filter.$or = [{ fullName: regex }, { email: regex }, { phone: regex }];
+    filter.$or = [
+      { fullName: regex },
+      { firstName: regex },
+      { lastName: regex },
+      { email: regex },
+      { phone: regex },
+      { city: regex },
+      { country: regex },
+    ];
   }
-  const items = await HotelGuest.find(filter).sort({ createdAt: -1 }).lean();
-  res.locals.data = items;
+
+  const [guests, reservations] = await Promise.all([
+    HotelGuest.find(filter).sort({ createdAt: -1 }).lean(),
+    HotelReservation.find({
+      organizationId,
+      ...(filter.establishmentId ? { establishmentId: filter.establishmentId } : {}),
+    })
+      .select('guestId guestName status checkInDate checkOutDate totalAmount paidAmount')
+      .lean(),
+  ]);
+
+  const canViewId = canAccessSensitiveIdentity(req);
+  const now = new Date();
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+
+  const enriched = guests.map((g) => {
+    const guestRes = reservations.filter(
+      (r) => (r.guestId && r.guestId.equals(g._id)) || r.guestName === g.fullName,
+    );
+    const completedOrActive = guestRes.filter((r) => r.status !== 'CANCELLED');
+    const staysCount = completedOrActive.length;
+    const totalSpent = completedOrActive.reduce((s, r) => s + (r.paidAmount || r.totalAmount || 0), 0);
+    const lastStay = completedOrActive
+      .map((r) => new Date(r.checkOutDate || r.checkInDate))
+      .sort((a, b) => b.getTime() - a.getTime())[0];
+
+    return {
+      ...g,
+      idNumber: canViewId ? g.idNumber : maskIdentityField(g.idNumber),
+      staysCount,
+      totalSpent,
+      lastStayDate: lastStay ? lastStay.toISOString() : null,
+      isRegular: staysCount >= 2 || Boolean(g.vip),
+    };
+  });
+
+  const stats = {
+    total: enriched.length,
+    newThisMonth: enriched.filter((g) => new Date(g.createdAt) >= startOfMonth).length,
+    regulars: enriched.filter((g) => g.isRegular).length,
+    totalSpentAll: enriched.reduce((sum, g) => sum + g.totalSpent, 0),
+  };
+
+  res.locals.data = enriched;
+  res.locals.meta = { stats, canViewIdentity: canViewId };
+}
+
+export async function getGuestDetail(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const guest = await HotelGuest.findOne({ _id: req.params.id, organizationId }).lean();
+  if (!guest) {
+    throw new AppError('NOT_FOUND', 'Client introuvable.', 404);
+  }
+
+  const canViewId = canAccessSensitiveIdentity(req);
+  const reservations = await HotelReservation.find({
+    organizationId,
+    $or: [{ guestId: guest._id }, { guestName: guest.fullName }],
+  })
+    .sort({ checkInDate: -1 })
+    .lean();
+
+  const resIds = reservations.map((r) => r._id);
+  const payments = await HotelPayment.find({
+    organizationId,
+    $or: [{ reservationId: { $in: resIds } }, { guestName: guest.fullName }],
+  })
+    .sort({ paidAt: -1 })
+    .lean();
+
+  const staysHistory = reservations.filter((r) =>
+    ['CHECKED_IN', 'CHECKED_OUT'].includes(r.status),
+  );
+
+  const invoices = reservations
+    .filter((r) => r.status !== 'CANCELLED')
+    .map((r) => ({
+      id: `INV-${r.reference || String(r._id).slice(-6).toUpperCase()}`,
+      reservationId: String(r._id),
+      reference: r.reference || String(r._id),
+      date: r.createdAt,
+      totalAmount: r.totalAmount || 0,
+      paidAmount: r.paidAmount || 0,
+      balanceDue: r.balanceDue ?? Math.max(0, (r.totalAmount || 0) - (r.paidAmount || 0)),
+      currency: r.currency || 'FCFA',
+      status:
+        (r.paidAmount || 0) >= (r.totalAmount || 0)
+          ? 'PAID'
+          : (r.paidAmount || 0) > 0
+            ? 'PARTIAL'
+            : 'UNPAID',
+    }));
+
+  const totalSpent = payments
+    .filter((p) => p.status === 'PAID')
+    .reduce((sum, p) => sum + (p.amount || 0), 0);
+
+  res.locals.data = {
+    guest: {
+      ...guest,
+      idNumber: canViewId ? guest.idNumber : maskIdentityField(guest.idNumber),
+      staysCount: reservations.filter((r) => r.status !== 'CANCELLED').length,
+      totalSpent,
+      isRegular: reservations.filter((r) => r.status !== 'CANCELLED').length >= 2 || Boolean(guest.vip),
+    },
+    reservations,
+    staysHistory,
+    invoices,
+    payments,
+    canViewIdentity: canViewId,
+  };
 }
 
 export async function createGuest(req: Request, res: Response): Promise<void> {
-  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const orgId = req.organizationContext!.organizationId;
+  const organizationId = new Types.ObjectId(orgId);
   const body = req.body as {
     establishmentId: string;
-    fullName: string;
+    firstName?: string;
+    lastName?: string;
+    fullName?: string;
     email?: string;
     phone?: string;
+    country?: string;
+    city?: string;
+    idType?: string;
     idNumber?: string;
     nationality?: string;
+    photoUrl?: string;
     vip?: boolean;
     notes?: string;
   };
+
+  let photoUrl = body.photoUrl || '';
+  let photoPublicId = '';
+  if (photoUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(photoUrl, {
+      folder: `katdestate/guests/${orgId}`,
+      resourceType: 'image',
+    });
+    photoUrl = uploaded.secureUrl || uploaded.url;
+    photoPublicId = uploaded.publicId;
+  }
+
+  const computedFullName =
+    body.fullName?.trim() || `${body.firstName?.trim() || ''} ${body.lastName?.trim() || ''}`.trim();
+
   const created = await HotelGuest.create({
     organizationId,
     establishmentId: new Types.ObjectId(body.establishmentId),
-    fullName: body.fullName.trim(),
+    firstName: body.firstName?.trim() || '',
+    lastName: body.lastName?.trim() || '',
+    fullName: computedFullName,
     email: body.email?.trim().toLowerCase() || '',
     phone: body.phone?.trim() || '',
+    country: body.country?.trim() || '',
+    city: body.city?.trim() || '',
+    idType: body.idType?.trim() || '',
     idNumber: body.idNumber?.trim() || '',
     nationality: body.nationality?.trim() || '',
+    photoUrl,
+    photoPublicId,
     vip: Boolean(body.vip),
     notes: body.notes?.trim() || '',
   });
   res.status(201);
   res.locals.data = created.toObject();
+}
+
+export async function updateGuest(req: Request, res: Response): Promise<void> {
+  const orgId = req.organizationContext!.organizationId;
+  const organizationId = new Types.ObjectId(orgId);
+  const guest = await HotelGuest.findOne({ _id: req.params.id, organizationId });
+  if (!guest) {
+    throw new AppError('NOT_FOUND', 'Client introuvable.', 404);
+  }
+
+  const body = req.body as Record<string, any>;
+  if (typeof body.photoUrl === 'string' && body.photoUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoUrl, {
+      folder: `katdestate/guests/${orgId}`,
+      resourceType: 'image',
+    });
+    guest.photoUrl = uploaded.secureUrl || uploaded.url;
+    guest.photoPublicId = uploaded.publicId;
+  } else if (body.photoUrl !== undefined) {
+    guest.photoUrl = body.photoUrl;
+  }
+
+  const fields = [
+    'firstName',
+    'lastName',
+    'fullName',
+    'email',
+    'phone',
+    'country',
+    'city',
+    'nationality',
+    'vip',
+    'notes',
+  ] as const;
+  for (const field of fields) {
+    if (body[field] !== undefined) {
+      guest.set(field, body[field]);
+    }
+  }
+  if ((body.firstName !== undefined || body.lastName !== undefined) && !body.fullName) {
+    guest.fullName = `${guest.firstName || ''} ${guest.lastName || ''}`.trim() || guest.fullName;
+  }
+
+  if (canAccessSensitiveIdentity(req)) {
+    if (body.idType !== undefined) guest.idType = body.idType;
+    if (body.idNumber !== undefined) guest.idNumber = body.idNumber;
+  }
+
+  await guest.save();
+  res.locals.data = guest.toObject();
+}
+
+export async function addGuestInternalNote(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const guest = await HotelGuest.findOne({ _id: req.params.id, organizationId });
+  if (!guest) {
+    throw new AppError('NOT_FOUND', 'Client introuvable.', 404);
+  }
+  const text = String((req.body as any)?.text || '').trim();
+  if (!text) {
+    throw new AppError('VALIDATION_ERROR', 'Le contenu de la note est requis.', 422);
+  }
+
+  guest.internalNotes.unshift({
+    text,
+    authorName: (req.body as any)?.authorName || req.user?.id || 'Réception',
+    createdAt: new Date(),
+  });
+  await guest.save();
+  res.status(201);
+  res.locals.data = guest.toObject();
+}
+
+export async function deleteOrAnonymizeGuest(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const guest = await HotelGuest.findOne({ _id: req.params.id, organizationId });
+  if (!guest) {
+    throw new AppError('NOT_FOUND', 'Client introuvable.', 404);
+  }
+
+  const linkedCount = await HotelReservation.countDocuments({
+    organizationId,
+    $or: [{ guestId: guest._id }, { guestName: guest.fullName }],
+  });
+
+  const forceAnonymize = req.query.mode === 'anonymize' || linkedCount > 0;
+
+  if (forceAnonymize) {
+    const anonTag = `Client Anonymisé #${String(guest._id).slice(-5).toUpperCase()}`;
+    if (guest.photoPublicId && !guest.photoPublicId.startsWith('local_')) {
+      await deleteFromCloudinary(guest.photoPublicId);
+    }
+    guest.firstName = 'Anonymisé';
+    guest.lastName = '';
+    guest.fullName = anonTag;
+    guest.email = '';
+    guest.phone = '';
+    guest.idType = '';
+    guest.idNumber = '';
+    guest.city = '';
+    guest.country = '';
+    guest.photoUrl = '';
+    guest.photoPublicId = '';
+    guest.isAnonymized = true;
+    await guest.save();
+
+    res.locals.data = { deleted: false, anonymized: true, guest: guest.toObject() };
+    return;
+  }
+
+  if (guest.photoPublicId && !guest.photoPublicId.startsWith('local_')) {
+    await deleteFromCloudinary(guest.photoPublicId);
+  }
+  await HotelGuest.deleteOne({ _id: guest._id, organizationId });
+  res.locals.data = { deleted: true, anonymized: false, id: req.params.id };
 }
 
 // ============================================================================

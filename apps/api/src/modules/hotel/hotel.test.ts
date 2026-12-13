@@ -290,5 +290,23 @@ describe('Gestion des établissements hôteliers', () => {
     expect(ci.body.data.status).toBe('CHECKED_IN');
     const co = await api().post(`${base}/reservations/${resId}/check-out`).set(authed(owner)).send({});
     expect(co.body.data.status).toBe('CHECKED_OUT');
+
+    // CRM Client : fiche détaillée (réservations, séjours, factures, paiements), note interne et anonymisation
+    const guestId = guest.body.data._id as string;
+    const noteRes = await api()
+      .post(`${base}/guests/${guestId}/notes`)
+      .set(authed(owner))
+      .send({ text: 'Préfère chambre calme en étage élevé' });
+    expect(noteRes.status).toBe(201);
+
+    const detail = await api().get(`${base}/guests/${guestId}`).set(authed(owner));
+    expect(detail.status).toBe(200);
+    expect(detail.body.data.invoices.length).toBeGreaterThanOrEqual(1);
+    expect(detail.body.data.payments.length).toBeGreaterThanOrEqual(1);
+    expect(detail.body.data.staysHistory.length).toBeGreaterThanOrEqual(1);
+
+    const anon = await api().delete(`${base}/guests/${guestId}`).set(authed(owner));
+    expect(anon.status).toBe(200);
+    expect(anon.body.data.anonymized).toBe(true);
   });
 });

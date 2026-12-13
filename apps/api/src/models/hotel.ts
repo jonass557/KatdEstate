@@ -146,17 +146,35 @@ export const HotelRoom =
   (models.HotelRoom as Model<HotelRoomDocument>) ??
   model<HotelRoomDocument>('HotelRoom', hotelRoomSchema);
 
+const guestNoteSubSchema = new Schema(
+  {
+    text: { type: String, required: true, trim: true, maxlength: 1000 },
+    authorName: { type: String, default: 'Staff' },
+    createdAt: { type: Date, default: () => new Date() },
+  },
+  { _id: true },
+);
+
 const hotelGuestSchema = new Schema(
   {
     organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    firstName: { type: String, trim: true, maxlength: 80, default: '' },
+    lastName: { type: String, trim: true, maxlength: 80, default: '' },
     fullName: { type: String, required: true, trim: true, maxlength: 140 },
     email: { type: String, trim: true, lowercase: true, maxlength: 160, default: '' },
     phone: { type: String, trim: true, maxlength: 40, default: '' },
+    country: { type: String, trim: true, maxlength: 80, default: '' },
+    city: { type: String, trim: true, maxlength: 80, default: '' },
+    idType: { type: String, trim: true, maxlength: 60, default: '' },
     idNumber: { type: String, trim: true, maxlength: 80, default: '' },
     nationality: { type: String, trim: true, maxlength: 80, default: '' },
+    photoUrl: { type: String, default: '' },
+    photoPublicId: { type: String, default: '' },
     vip: { type: Boolean, default: false },
+    isAnonymized: { type: Boolean, default: false },
     notes: { type: String, trim: true, maxlength: 1000, default: '' },
+    internalNotes: { type: [guestNoteSubSchema], default: [] },
   },
   { timestamps: true },
 );

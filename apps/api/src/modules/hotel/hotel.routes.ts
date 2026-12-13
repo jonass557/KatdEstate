@@ -81,14 +81,22 @@ const updateRoomSchema = createRoomSchema.partial();
 
 const createGuestSchema = z.object({
   establishmentId: objectIdSchema,
+  firstName: z.string().max(80).optional(),
+  lastName: z.string().max(80).optional(),
   fullName: z.string().trim().min(2).max(140),
   email: z.string().email().optional().or(z.literal('')),
   phone: z.string().max(40).optional(),
+  country: z.string().max(80).optional(),
+  city: z.string().max(80).optional(),
+  idType: z.string().max(60).optional(),
   idNumber: z.string().max(80).optional(),
   nationality: z.string().max(80).optional(),
+  photoUrl: z.string().optional(),
   vip: z.boolean().optional(),
   notes: z.string().max(1000).optional(),
 });
+
+const updateGuestSchema = createGuestSchema.omit({ establishmentId: true }).partial();
 
 const reservationServiceSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -269,6 +277,31 @@ export function createHotelRouter(config: AppConfig) {
     requirePermission('properties.create'),
     validateRequest(createGuestSchema),
     respond(service.createGuest),
+  );
+  router.get(
+    '/guests/:id',
+    requirePermission('properties.view'),
+    validateRequest(idParams, 'params'),
+    respond(service.getGuestDetail),
+  );
+  router.patch(
+    '/guests/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    validateRequest(updateGuestSchema),
+    respond(service.updateGuest),
+  );
+  router.post(
+    '/guests/:id/notes',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.addGuestInternalNote),
+  );
+  router.delete(
+    '/guests/:id',
+    requirePermission('properties.delete'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteOrAnonymizeGuest),
   );
 
   // Reservations (with strict anti-overlap check & room status sync)
