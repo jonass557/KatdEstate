@@ -311,6 +311,58 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.getReceptionBoard),
   );
 
+  // Billing, Invoices, PDF, Taxes, Refunds & Provider Verification
+  router.get(
+    '/billing',
+    requirePermission('properties.view'),
+    respond(service.getBillingOverview),
+  );
+  router.put(
+    '/tax-settings',
+    requirePermission('properties.update'),
+    respond(service.upsertTaxSettings),
+  );
+  router.post(
+    '/invoices',
+    requirePermission('properties.create'),
+    respond(service.createInvoice),
+  );
+  router.post(
+    '/invoices/:id/extra-charges',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.addInvoiceExtraCharge),
+  );
+  router.post(
+    '/invoices/:id/payments',
+    requirePermission('properties.create'),
+    validateRequest(idParams, 'params'),
+    respond(service.recordInvoicePayment),
+  );
+  router.post(
+    '/hotel-payments/verify',
+    requirePermission('properties.update'),
+    respond(service.verifyHotelPayment),
+  );
+  router.post(
+    '/invoices/:id/refund',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.refundInvoice),
+  );
+  router.get(
+    '/invoices/:id/pdf',
+    requirePermission('properties.view'),
+    validateRequest(idParams, 'params'),
+    respond(service.downloadInvoicePdf),
+  );
+  router.post(
+    '/invoices/:id/send-email',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.sendInvoiceEmail),
+  );
+
   // Reservations (with strict anti-overlap check & room status sync)
   router.get(
     '/reservations',

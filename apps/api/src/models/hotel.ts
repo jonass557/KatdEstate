@@ -306,27 +306,114 @@ export const HotelHousekeepingTask =
   (models.HotelHousekeepingTask as Model<HotelHousekeepingTaskDocument>) ??
   model<HotelHousekeepingTaskDocument>('HotelHousekeepingTask', hotelHousekeepingTaskSchema);
 
+const hotelInvoiceItemSubSchema = new Schema(
+  {
+    label: { type: String, required: true, trim: true },
+    category: {
+      type: String,
+      enum: ['ROOM', 'RESTAURANT', 'SERVICE', 'EXTRA'],
+      default: 'ROOM',
+    },
+    quantity: { type: Number, min: 1, default: 1 },
+    unitPrice: { type: Number, min: 0, required: true },
+    total: { type: Number, min: 0, required: true },
+  },
+  { _id: false },
+);
+
+const hotelInvoiceSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    reservationId: { type: Schema.Types.ObjectId, ref: 'HotelReservation', index: true },
+    guestId: { type: Schema.Types.ObjectId, ref: 'HotelGuest' },
+    guestName: { type: String, required: true, trim: true },
+    guestEmail: { type: String, trim: true, lowercase: true, default: '' },
+    invoiceNumber: { type: String, required: true, trim: true, index: true },
+    items: { type: [hotelInvoiceItemSubSchema], default: [] },
+    subtotal: { type: Number, min: 0, default: 0 },
+    taxRate: { type: Number, min: 0, max: 100, default: 0 },
+    taxLabel: { type: String, trim: true, default: 'TVA' },
+    taxAmount: { type: Number, min: 0, default: 0 },
+    extraChargesTotal: { type: Number, min: 0, default: 0 },
+    totalAmount: { type: Number, min: 0, default: 0 },
+    paidAmount: { type: Number, min: 0, default: 0 },
+    balanceDue: { type: Number, min: 0, default: 0 },
+    refundedAmount: { type: Number, min: 0, default: 0 },
+    currency: { type: String, default: 'FCFA' },
+    status: {
+      type: String,
+      enum: ['UNPAID', 'PARTIAL', 'PAID', 'REFUNDED'],
+      default: 'UNPAID',
+      index: true,
+    },
+    emailSentAt: { type: Date },
+  },
+  { timestamps: true },
+);
+
+export type HotelInvoiceDocument = InferSchemaType<typeof hotelInvoiceSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelInvoice =
+  (models.HotelInvoice as Model<HotelInvoiceDocument>) ??
+  model<HotelInvoiceDocument>('HotelInvoice', hotelInvoiceSchema);
+
+const hotelTaxSettingsSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    taxLabel: { type: String, default: 'TVA / Taxe de séjour', trim: true },
+    taxRate: { type: Number, min: 0, max: 100, default: 18 },
+    defaultCurrency: { type: String, default: 'FCFA', trim: true },
+  },
+  { timestamps: true },
+);
+
+export type HotelTaxSettingsDocument = InferSchemaType<typeof hotelTaxSettingsSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelTaxSettings =
+  (models.HotelTaxSettings as Model<HotelTaxSettingsDocument>) ??
+  model<HotelTaxSettingsDocument>('HotelTaxSettings', hotelTaxSettingsSchema);
+
 const hotelPaymentSchema = new Schema(
   {
     organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
     reservationId: { type: Schema.Types.ObjectId, ref: 'HotelReservation' },
+    invoiceId: { type: Schema.Types.ObjectId, ref: 'HotelInvoice', index: true },
     guestName: { type: String, trim: true, default: 'Client' },
     amount: { type: Number, min: 0, required: true },
     currency: { type: String, default: 'FCFA' },
     method: {
       type: String,
-      enum: ['CASH', 'CARD', 'MOBILE_MONEY', 'BANK_TRANSFER'],
+      enum: [
+        'CASH',
+        'CARD',
+        'MOBILE_MONEY',
+        'BANK_TRANSFER',
+        'MTN_MOMO',
+        'ORANGE_MONEY',
+        'CINETPAY',
+        'FLUTTERWAVE',
+      ],
       default: 'MOBILE_MONEY',
     },
+    provider: { type: String, trim: true, default: 'MANUAL' },
+    providerReference: { type: String, trim: true, default: '' },
+    country: { type: String, trim: true, default: 'CI' },
+    verifiedAt: { type: Date },
     category: {
       type: String,
-      enum: ['ROOM', 'RESTAURANT', 'SERVICE'],
+      enum: ['ROOM', 'RESTAURANT', 'SERVICE', 'EXTRA'],
       default: 'ROOM',
     },
+    isRefund: { type: Boolean, default: false },
+    refundReason: { type: String, trim: true, default: '' },
     status: {
       type: String,
-      enum: ['PAID', 'PENDING', 'REFUNDED'],
+      enum: ['PAID', 'PENDING', 'PENDING_VERIFICATION', 'FAILED', 'REFUNDED'],
       default: 'PAID',
       index: true,
     },

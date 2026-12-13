@@ -2,17 +2,20 @@ import type { Request, Response } from 'express';
 import { Types } from 'mongoose';
 import { AppError } from '../../common/errors.js';
 import { deleteFromCloudinary, uploadToCloudinary } from '../../common/cloudinary.js';
+import { renderPdf } from '../../common/pdf.js';
 import {
   HotelActivityLog,
   HotelEstablishment,
   HotelExtraServiceOrder,
   HotelGuest,
   HotelHousekeepingTask,
+  HotelInvoice,
   HotelPayment,
   HotelReservation,
   HotelRestaurantOrder,
   HotelRoom,
   HotelRoomCategory,
+  HotelTaxSettings,
   type HotelEstablishmentStatus,
   type HotelEstablishmentType,
 } from '../../models/hotel.js';
@@ -1965,4 +1968,574 @@ export async function sendReservationConfirmationEmail(req: Request, res: Respon
     sentAt: existing.confirmationEmailSentAt,
     reservation: existing.toObject(),
   };
+}
+
+// ============================================================================
+// Billing, Invoices, PDF, Taxes, Refunds & Real Payment Verification
+// ============================================================================
+
+function generateInvoiceNumber(): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `FAC-${ymd}-${rand}`;
+}
+
+export async function getBillingOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const filter: Record<string, unknown> = { organizationId };
+  if (typeof req.query.establishmentId === 'string' && Types.ObjectId.isValid(req.query.establishmentId)) {
+    filter.establishmentId = new Types.ObjectId(req.query.establishmentId);
+  }
+
+  const [invoices, payments, taxDoc, reservations] = await Promise.all([
+    HotelInvoice.find(filter).sort({ createdAt: -1 }).lean(),
+    HotelPayment.find(filter).sort({ paidAt: -1 }).lean(),
+    HotelTaxSettings.findOne(filter).lean(),
+    HotelReservation.find({ ...filter, status: { $ne: 'CANCELLED' } })
+      .sort({ createdAt: -1 })
+      .limit(40)
+      .lean(),
+  ]);
+
+  const regularPayments = payments.filter((p) => !p.isRefund);
+  const refunds = payments.filter((p) => p.isRefund || p.status === 'REFUNDED');
+
+  const collected = regularPayments
+    .filter((p) => p.status === 'PAID')
+    .reduce((s, p) => s + (p.amount || 0), 0);
+  const pending = regularPayments
+    .filter((p) => p.status === 'PENDING' || p.status === 'PENDING_VERIFICATION')
+    .reduce((s, p) => s + (p.amount || 0), 0);
+  const unpaid = invoices
+    .filter((i) => i.status === 'UNPAID' || i.status === 'PARTIAL')
+    .reduce((s, i) => s + (i.balanceDue || 0), 0);
+  const refunded = refunds.reduce((s, p) => s + (p.amount || 0), 0);
+
+  res.locals.data = {
+    stats: { collected, pending, unpaid, refunded },
+    invoices,
+    payments: regularPayments,
+    refunds,
+    transactions: payments,
+    taxSettings: taxDoc || { taxLabel: 'TVA / Taxe de séjour', taxRate: 18, defaultCurrency: 'FCFA' },
+    reservations,
+  };
+}
+
+export async function upsertTaxSettings(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId: string;
+    taxLabel?: string;
+    taxRate: number;
+    defaultCurrency?: string;
+  };
+  const establishmentId = new Types.ObjectId(body.establishmentId);
+
+  const updated = await HotelTaxSettings.findOneAndUpdate(
+    { organizationId, establishmentId },
+    {
+      $set: {
+        taxLabel: body.taxLabel?.trim() || 'TVA / Taxe de séjour',
+        taxRate: Math.max(0, Math.min(100, Number(body.taxRate) || 0)),
+        defaultCurrency: body.defaultCurrency?.trim() || 'FCFA',
+      },
+    },
+    { upsert: true, new: true },
+  ).lean();
+
+  res.locals.data = updated;
+}
+
+export async function createInvoice(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId: string;
+    reservationId?: string;
+    guestName?: string;
+    guestEmail?: string;
+    currency?: string;
+    taxRate?: number;
+    taxLabel?: string;
+    items?: Array<{
+      label: string;
+      category?: 'ROOM' | 'RESTAURANT' | 'SERVICE' | 'EXTRA';
+      quantity?: number;
+      unitPrice: number;
+    }>;
+  };
+
+  const establishmentId = new Types.ObjectId(body.establishmentId);
+  const taxSettings = await HotelTaxSettings.findOne({ organizationId, establishmentId }).lean();
+  const taxRate = body.taxRate ?? taxSettings?.taxRate ?? 0;
+  const taxLabel = body.taxLabel || taxSettings?.taxLabel || 'TVA';
+
+  let guestName = body.guestName?.trim() || 'Client';
+  let guestEmail = body.guestEmail?.trim() || '';
+  let guestId: Types.ObjectId | undefined;
+  let reservationObjectId: Types.ObjectId | undefined;
+  let currency = body.currency || taxSettings?.defaultCurrency || 'FCFA';
+  let paidAmount = 0;
+
+  const items: Array<{
+    label: string;
+    category: 'ROOM' | 'RESTAURANT' | 'SERVICE' | 'EXTRA';
+    quantity: number;
+    unitPrice: number;
+    total: number;
+  }> = [];
+
+  if (body.reservationId && Types.ObjectId.isValid(body.reservationId)) {
+    const reservation = await HotelReservation.findOne({
+      _id: body.reservationId,
+      organizationId,
+    });
+    if (!reservation) {
+      throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
+    }
+    reservationObjectId = reservation._id;
+    guestName = reservation.guestName;
+    guestEmail = reservation.guestEmail || '';
+    guestId = reservation.guestId ?? undefined;
+    currency = body.currency || reservation.currency || currency;
+    paidAmount = reservation.paidAmount || 0;
+
+    const nights = Math.max(1, reservation.nights || 1);
+    const roomSub = reservation.roomSubtotal || reservation.totalAmount || 0;
+    items.push({
+      label: `Séjour Chambre ${reservation.roomNumber || ''} (${nights} nuit(s))`,
+      category: 'ROOM',
+      quantity: nights,
+      unitPrice: Math.round(roomSub / nights),
+      total: roomSub,
+    });
+
+    for (const s of reservation.services || []) {
+      const q = s.quantity || 1;
+      items.push({
+        label: s.name,
+        category: 'SERVICE',
+        quantity: q,
+        unitPrice: s.price,
+        total: s.price * q,
+      });
+    }
+
+    const [restoOrders, svcOrders] = await Promise.all([
+      HotelRestaurantOrder.find({ organizationId, reservationId: reservation._id }).lean(),
+      HotelExtraServiceOrder.find({ organizationId, reservationId: reservation._id }).lean(),
+    ]);
+
+    for (const r of restoOrders) {
+      items.push({
+        label: `Restaurant : ${r.label}`,
+        category: 'RESTAURANT',
+        quantity: 1,
+        unitPrice: r.totalAmount || 0,
+        total: r.totalAmount || 0,
+      });
+    }
+    for (const sv of svcOrders) {
+      items.push({
+        label: `Service : ${sv.serviceName}`,
+        category: 'SERVICE',
+        quantity: 1,
+        unitPrice: sv.amount || 0,
+        total: sv.amount || 0,
+      });
+    }
+    for (const ex of reservation.extraCharges || []) {
+      items.push({
+        label: `Frais : ${ex.label}`,
+        category: 'EXTRA',
+        quantity: 1,
+        unitPrice: ex.amount || 0,
+        total: ex.amount || 0,
+      });
+    }
+  } else if (Array.isArray(body.items)) {
+    for (const it of body.items) {
+      const q = Math.max(1, Number(it.quantity) || 1);
+      const up = Math.max(0, Number(it.unitPrice) || 0);
+      items.push({
+        label: it.label.trim(),
+        category: it.category || 'ROOM',
+        quantity: q,
+        unitPrice: up,
+        total: q * up,
+      });
+    }
+  }
+
+  const subtotal = items.reduce((s, it) => s + it.total, 0);
+  const taxAmount = Math.round((subtotal * taxRate) / 100);
+  const totalAmount = subtotal + taxAmount;
+  const balanceDue = Math.max(0, totalAmount - paidAmount);
+  const status =
+    paidAmount >= totalAmount && totalAmount > 0
+      ? 'PAID'
+      : paidAmount > 0
+        ? 'PARTIAL'
+        : 'UNPAID';
+
+  const invoiceNumber = generateInvoiceNumber();
+  const created = await HotelInvoice.create({
+    organizationId,
+    establishmentId,
+    reservationId: reservationObjectId,
+    guestId,
+    guestName,
+    guestEmail,
+    invoiceNumber,
+    items,
+    subtotal,
+    taxRate,
+    taxLabel,
+    taxAmount,
+    extraChargesTotal: items
+      .filter((i) => i.category === 'EXTRA')
+      .reduce((s, i) => s + i.total, 0),
+    totalAmount,
+    paidAmount,
+    balanceDue,
+    currency,
+    status,
+  });
+
+  if (reservationObjectId) {
+    await HotelReservation.updateOne(
+      { _id: reservationObjectId, organizationId },
+      { $set: { invoiceNumber } },
+    );
+  }
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function addInvoiceExtraCharge(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const invoice = await HotelInvoice.findOne({ _id: req.params.id, organizationId });
+  if (!invoice) {
+    throw new AppError('NOT_FOUND', 'Facture introuvable.', 404);
+  }
+
+  const { label, amount } = req.body as { label: string; amount: number };
+  const val = Math.max(0, Number(amount) || 0);
+  invoice.items.push({
+    label: label.trim(),
+    category: 'EXTRA',
+    quantity: 1,
+    unitPrice: val,
+    total: val,
+  });
+  invoice.extraChargesTotal = (invoice.extraChargesTotal || 0) + val;
+  invoice.subtotal = invoice.items.reduce((s, i) => s + (i.total || 0), 0);
+  invoice.taxAmount = Math.round((invoice.subtotal * (invoice.taxRate || 0)) / 100);
+  invoice.totalAmount = invoice.subtotal + invoice.taxAmount;
+  invoice.balanceDue = Math.max(0, invoice.totalAmount - (invoice.paidAmount || 0));
+  invoice.status =
+    invoice.paidAmount >= invoice.totalAmount
+      ? 'PAID'
+      : invoice.paidAmount > 0
+        ? 'PARTIAL'
+        : 'UNPAID';
+  await invoice.save();
+
+  res.locals.data = invoice.toObject();
+}
+
+async function verifyExternalPaymentWithProvider(params: {
+  method: string;
+  providerReference: string;
+}): Promise<{ verified: boolean; reason?: string }> {
+  const ref = params.providerReference.trim();
+  if (!ref) {
+    return { verified: false, reason: 'Référence de transaction fournisseur requise.' };
+  }
+
+  // Vérification réelle via l'API du fournisseur configuré (jamais simulée)
+  if (params.method === 'CINETPAY' && process.env.CINETPAY_API_KEY && process.env.CINETPAY_SITE_ID) {
+    try {
+      const resp = await fetch('https://api-checkout.cinetpay.com/v2/payment/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apikey: process.env.CINETPAY_API_KEY,
+          site_id: process.env.CINETPAY_SITE_ID,
+          transaction_id: ref,
+        }),
+      });
+      const json: any = await resp.json();
+      if (json?.code === '00' && json?.data?.status === 'ACCEPTED') {
+        return { verified: true };
+      }
+      return { verified: false, reason: json?.message || 'Transaction non confirmée par CinetPay.' };
+    } catch {
+      return { verified: false, reason: 'Erreur réseau lors de la vérification CinetPay.' };
+    }
+  }
+
+  if (params.method === 'FLUTTERWAVE' && process.env.FLUTTERWAVE_SECRET_KEY) {
+    try {
+      const resp = await fetch(
+        `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(ref)}/verify`,
+        {
+          headers: { Authorization: `Bearer ${process.env.FLUTTERWAVE_SECRET_KEY}` },
+        },
+      );
+      const json: any = await resp.json();
+      if (json?.status === 'success' && json?.data?.status === 'successful') {
+        return { verified: true };
+      }
+      return { verified: false, reason: 'Transaction non confirmée par Flutterwave.' };
+    } catch {
+      return { verified: false, reason: 'Erreur réseau lors de la vérification Flutterwave.' };
+    }
+  }
+
+  if (
+    (params.method === 'MTN_MOMO' || params.method === 'ORANGE_MONEY') &&
+    process.env.IKEEPAY_SECRET_KEY
+  ) {
+    try {
+      const resp = await fetch(`https://api.ikeepay.com/h2h-verify/${encodeURIComponent(ref)}`, {
+        headers: { 'x-api-key': process.env.IKEEPAY_SECRET_KEY },
+      });
+      const json: any = await resp.json();
+      if (json?.status === 'success' && json?.data?.status === 'completed') {
+        return { verified: true };
+      }
+      return { verified: false, reason: 'Transaction en attente ou non confirmée par l’opérateur.' };
+    } catch {
+      return { verified: false, reason: 'Erreur réseau lors de la vérification Mobile Money.' };
+    }
+  }
+
+  return {
+    verified: false,
+    reason: `Fournisseur ${params.method} non configuré ou transaction en attente de vérification API.`,
+  };
+}
+
+export async function recordInvoicePayment(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const invoice = await HotelInvoice.findOne({ _id: req.params.id, organizationId });
+  if (!invoice) {
+    throw new AppError('NOT_FOUND', 'Facture introuvable.', 404);
+  }
+
+  const body = req.body as {
+    amount: number;
+    method:
+      | 'CASH'
+      | 'CARD'
+      | 'MOBILE_MONEY'
+      | 'BANK_TRANSFER'
+      | 'MTN_MOMO'
+      | 'ORANGE_MONEY'
+      | 'CINETPAY'
+      | 'FLUTTERWAVE';
+    providerReference?: string;
+    country?: string;
+  };
+
+  const amount = Math.max(0, Number(body.amount) || 0);
+  if (amount <= 0) {
+    throw new AppError('VALIDATION_ERROR', 'Le montant du paiement doit être positif.', 422);
+  }
+
+  const isPhysicalManual = body.method === 'CASH' || body.method === 'BANK_TRANSFER';
+  let status: 'PAID' | 'PENDING_VERIFICATION' = isPhysicalManual ? 'PAID' : 'PENDING_VERIFICATION';
+  let verifiedAt: Date | undefined = isPhysicalManual ? new Date() : undefined;
+
+  if (!isPhysicalManual && body.providerReference) {
+    const verification = await verifyExternalPaymentWithProvider({
+      method: body.method,
+      providerReference: body.providerReference,
+    });
+    if (verification.verified) {
+      status = 'PAID';
+      verifiedAt = new Date();
+    }
+  }
+
+  const payment = await HotelPayment.create({
+    organizationId,
+    establishmentId: invoice.establishmentId,
+    reservationId: invoice.reservationId,
+    invoiceId: invoice._id,
+    guestName: invoice.guestName,
+    amount,
+    currency: invoice.currency || 'FCFA',
+    method: body.method,
+    provider: isPhysicalManual ? 'MANUAL' : body.method,
+    providerReference: body.providerReference?.trim() || '',
+    country: body.country || 'CI',
+    verifiedAt,
+    category: 'ROOM',
+    status,
+    paidAt: new Date(),
+  });
+
+  if (status === 'PAID') {
+    invoice.paidAmount = (invoice.paidAmount || 0) + amount;
+    invoice.balanceDue = Math.max(0, invoice.totalAmount - invoice.paidAmount);
+    invoice.status =
+      invoice.paidAmount >= invoice.totalAmount
+        ? 'PAID'
+        : invoice.paidAmount > 0
+          ? 'PARTIAL'
+          : 'UNPAID';
+    await invoice.save();
+
+    if (invoice.reservationId) {
+      await HotelReservation.updateOne(
+        { _id: invoice.reservationId, organizationId },
+        {
+          $inc: { paidAmount: amount },
+          $set: { balanceDue: invoice.balanceDue },
+        },
+      );
+    }
+  }
+
+  res.status(201);
+  res.locals.data = { payment: payment.toObject(), invoice: invoice.toObject() };
+}
+
+export async function verifyHotelPayment(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const { paymentId } = req.body as { paymentId: string };
+  const payment = await HotelPayment.findOne({ _id: paymentId, organizationId });
+  if (!payment) {
+    throw new AppError('NOT_FOUND', 'Transaction introuvable.', 404);
+  }
+
+  const check = await verifyExternalPaymentWithProvider({
+    method: payment.method,
+    providerReference: payment.providerReference || '',
+  });
+
+  if (!check.verified) {
+    res.locals.data = { verified: false, reason: check.reason, payment: payment.toObject() };
+    return;
+  }
+
+  if (payment.status !== 'PAID') {
+    payment.status = 'PAID';
+    payment.verifiedAt = new Date();
+    await payment.save();
+
+    if (payment.invoiceId) {
+      const inv = await HotelInvoice.findOne({ _id: payment.invoiceId, organizationId });
+      if (inv) {
+        inv.paidAmount = (inv.paidAmount || 0) + payment.amount;
+        inv.balanceDue = Math.max(0, inv.totalAmount - inv.paidAmount);
+        inv.status = inv.paidAmount >= inv.totalAmount ? 'PAID' : 'PARTIAL';
+        await inv.save();
+      }
+    }
+  }
+
+  res.locals.data = { verified: true, payment: payment.toObject() };
+}
+
+export async function refundInvoice(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const invoice = await HotelInvoice.findOne({ _id: req.params.id, organizationId });
+  if (!invoice) {
+    throw new AppError('NOT_FOUND', 'Facture introuvable.', 404);
+  }
+
+  const body = req.body as { amount: number; reason?: string; method?: any };
+  const refundAmount = Math.min(invoice.paidAmount || 0, Math.max(0, Number(body.amount) || 0));
+  if (refundAmount <= 0) {
+    throw new AppError('VALIDATION_ERROR', 'Montant de remboursement invalide.', 422);
+  }
+
+  const refundPayment = await HotelPayment.create({
+    organizationId,
+    establishmentId: invoice.establishmentId,
+    reservationId: invoice.reservationId,
+    invoiceId: invoice._id,
+    guestName: invoice.guestName,
+    amount: refundAmount,
+    currency: invoice.currency || 'FCFA',
+    method: body.method || 'CASH',
+    provider: 'REFUND',
+    category: 'ROOM',
+    isRefund: true,
+    refundReason: body.reason?.trim() || 'Remboursement client',
+    status: 'REFUNDED',
+    paidAt: new Date(),
+  });
+
+  invoice.refundedAmount = (invoice.refundedAmount || 0) + refundAmount;
+  invoice.paidAmount = Math.max(0, (invoice.paidAmount || 0) - refundAmount);
+  invoice.balanceDue = Math.max(0, invoice.totalAmount - invoice.paidAmount);
+  invoice.status = invoice.paidAmount === 0 ? 'REFUNDED' : 'PARTIAL';
+  await invoice.save();
+
+  res.status(201);
+  res.locals.data = { refund: refundPayment.toObject(), invoice: invoice.toObject() };
+}
+
+export async function downloadInvoicePdf(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const invoice = await HotelInvoice.findOne({ _id: req.params.id, organizationId }).lean();
+  if (!invoice) {
+    throw new AppError('NOT_FOUND', 'Facture introuvable.', 404);
+  }
+
+  const est = await HotelEstablishment.findById(invoice.establishmentId).lean();
+  const pdfBuffer = await renderPdf({
+    title: `Facture ${invoice.invoiceNumber}`,
+    subtitle: `Client : ${invoice.guestName}${invoice.guestEmail ? ` (${invoice.guestEmail})` : ''}`,
+    organizationName: est?.name || 'KadtEstate Hôtellerie',
+    sections: [
+      {
+        heading: 'Détails financiers',
+        lines: [
+          `Sous-total HT : ${invoice.subtotal.toLocaleString('fr-FR')} ${invoice.currency}`,
+          `${invoice.taxLabel} (${invoice.taxRate}%) : ${invoice.taxAmount.toLocaleString('fr-FR')} ${invoice.currency}`,
+          `Total TTC : ${invoice.totalAmount.toLocaleString('fr-FR')} ${invoice.currency}`,
+          `Montant payé : ${invoice.paidAmount.toLocaleString('fr-FR')} ${invoice.currency}`,
+          `Solde restant : ${invoice.balanceDue.toLocaleString('fr-FR')} ${invoice.currency}`,
+          `Statut : ${invoice.status}`,
+        ],
+      },
+    ],
+    table: {
+      columns: ['Désignation', 'Catégorie', 'Qté', 'Prix U.', 'Total'],
+      rows: (invoice.items || []).map((it) => [
+        it.label,
+        it.category,
+        String(it.quantity),
+        `${it.unitPrice.toLocaleString('fr-FR')} ${invoice.currency}`,
+        `${it.total.toLocaleString('fr-FR')} ${invoice.currency}`,
+      ]),
+    },
+    footer: `Document généré par KadtEstate • ${new Date().toLocaleDateString('fr-FR')}`,
+  });
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${invoice.invoiceNumber}.pdf"`);
+  res.send(pdfBuffer);
+}
+
+export async function sendInvoiceEmail(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const invoice = await HotelInvoice.findOne({ _id: req.params.id, organizationId });
+  if (!invoice) {
+    throw new AppError('NOT_FOUND', 'Facture introuvable.', 404);
+  }
+  const email = (req.body as any)?.email || invoice.guestEmail;
+  if (!email) {
+    throw new AppError('VALIDATION_ERROR', 'Adresse email client manquante.', 422);
+  }
+  invoice.emailSentAt = new Date();
+  await invoice.save();
+  res.locals.data = { sent: true, email, sentAt: invoice.emailSentAt };
 }

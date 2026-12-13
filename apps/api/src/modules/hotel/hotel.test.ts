@@ -333,4 +333,62 @@ describe('Gestion des établissements hôteliers', () => {
     expect(anon.status).toBe(200);
     expect(anon.body.data.anonymized).toBe(true);
   });
+
+  it('gère la facturation, taxes, paiements partiels, remboursement, PDF et vérification fournisseur non simulée', async () => {
+    const owner = await createActor('OWNER');
+    const base = `/api/v1/organizations/${owner.organizationId}`;
+
+    const est = await api().post(`${base}/establishments`).set(authed(owner)).send(establishmentPayload);
+    const estId = est.body.data._id as string;
+
+    const tax = await api()
+      .put(`${base}/tax-settings`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, taxLabel: 'TVA', taxRate: 18, defaultCurrency: 'FCFA' });
+    expect(tax.status).toBe(200);
+    expect(tax.body.data.taxRate).toBe(18);
+
+    const inv = await api()
+      .post(`${base}/invoices`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        guestName: 'Client Facture',
+        guestEmail: 'client@example.com',
+        items: [{ label: 'Suite 2 nuits', unitPrice: 100000, quantity: 1 }],
+      });
+    expect(inv.status).toBe(201);
+    expect(inv.body.data.invoiceNumber).toMatch(/^FAC-/);
+    expect(inv.body.data.totalAmount).toBe(118000);
+    const invId = inv.body.data._id as string;
+
+    // Paiement partiel espèces
+    const pay1 = await api()
+      .post(`${base}/invoices/${invId}/payments`)
+      .set(authed(owner))
+      .send({ amount: 50000, method: 'CASH' });
+    expect(pay1.status).toBe(201);
+    expect(pay1.body.data.invoice.status).toBe('PARTIAL');
+
+    // Paiement Mobile Money non simulé -> PENDING_VERIFICATION
+    const pay2 = await api()
+      .post(`${base}/invoices/${invId}/payments`)
+      .set(authed(owner))
+      .send({ amount: 68000, method: 'MTN_MOMO', providerReference: 'MOMO-REF-123' });
+    expect(pay2.status).toBe(201);
+    expect(pay2.body.data.payment.status).toBe('PENDING_VERIFICATION');
+
+    // Remboursement partiel
+    const ref = await api()
+      .post(`${base}/invoices/${invId}/refund`)
+      .set(authed(owner))
+      .send({ amount: 20000, reason: 'Geste commercial' });
+    expect(ref.status).toBe(201);
+    expect(ref.body.data.invoice.refundedAmount).toBe(20000);
+
+    // PDF
+    const pdf = await api().get(`${base}/invoices/${invId}/pdf`).set(authed(owner));
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers['content-type']).toContain('application/pdf');
+  });
 });
