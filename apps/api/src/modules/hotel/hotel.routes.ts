@@ -304,6 +304,13 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.deleteOrAnonymizeGuest),
   );
 
+  // Reception (Arrivées / Départs / Housekeeping sync)
+  router.get(
+    '/reception',
+    requirePermission('properties.view'),
+    respond(service.getReceptionBoard),
+  );
+
   // Reservations (with strict anti-overlap check & room status sync)
   router.get(
     '/reservations',

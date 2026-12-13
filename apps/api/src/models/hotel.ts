@@ -233,6 +233,24 @@ const hotelReservationSchema = new Schema(
     balanceDue: { type: Number, min: 0, default: 0 },
     currency: { type: String, default: 'FCFA' },
     notes: { type: String, trim: true, maxlength: 2000, default: '' },
+    identityVerified: { type: Boolean, default: false },
+    actualCheckInAt: { type: Date },
+    actualCheckOutAt: { type: Date },
+    checkInObservations: { type: String, trim: true, maxlength: 1000, default: '' },
+    extraCharges: {
+      type: [
+        new Schema(
+          {
+            label: { type: String, required: true, trim: true },
+            amount: { type: Number, min: 0, required: true },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
+    extraChargesTotal: { type: Number, min: 0, default: 0 },
+    invoiceNumber: { type: String, trim: true, default: '' },
     confirmationEmailSentAt: { type: Date },
     history: { type: [reservationHistorySubSchema], default: [] },
     status: {
@@ -251,6 +269,42 @@ export type HotelReservationDocument = InferSchemaType<typeof hotelReservationSc
 export const HotelReservation =
   (models.HotelReservation as Model<HotelReservationDocument>) ??
   model<HotelReservationDocument>('HotelReservation', hotelReservationSchema);
+
+const hotelHousekeepingTaskSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    roomId: { type: Schema.Types.ObjectId, ref: 'HotelRoom', required: true, index: true },
+    roomNumber: { type: String, trim: true, required: true },
+    reservationId: { type: Schema.Types.ObjectId, ref: 'HotelReservation' },
+    taskType: {
+      type: String,
+      enum: ['CHECKOUT_CLEANING', 'DAILY_CLEANING', 'DEEP_CLEANING', 'MAINTENANCE'],
+      default: 'CHECKOUT_CLEANING',
+    },
+    priority: {
+      type: String,
+      enum: ['LOW', 'MEDIUM', 'HIGH', 'URGENT'],
+      default: 'HIGH',
+    },
+    status: {
+      type: String,
+      enum: ['PENDING', 'IN_PROGRESS', 'DONE'],
+      default: 'PENDING',
+      index: true,
+    },
+    assignedTo: { type: String, trim: true, default: '' },
+    notes: { type: String, trim: true, default: '' },
+  },
+  { timestamps: true },
+);
+
+export type HotelHousekeepingTaskDocument = InferSchemaType<typeof hotelHousekeepingTaskSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelHousekeepingTask =
+  (models.HotelHousekeepingTask as Model<HotelHousekeepingTaskDocument>) ??
+  model<HotelHousekeepingTaskDocument>('HotelHousekeepingTask', hotelHousekeepingTaskSchema);
 
 const hotelPaymentSchema = new Schema(
   {

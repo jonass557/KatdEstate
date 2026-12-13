@@ -7,6 +7,7 @@ import {
   HotelEstablishment,
   HotelExtraServiceOrder,
   HotelGuest,
+  HotelHousekeepingTask,
   HotelPayment,
   HotelReservation,
   HotelRestaurantOrder,
@@ -1672,6 +1673,60 @@ export async function cancelReservation(req: Request, res: Response): Promise<vo
   res.locals.data = existing.toObject();
 }
 
+export async function getReceptionBoard(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const filter: Record<string, unknown> = { organizationId };
+  if (typeof req.query.establishmentId === 'string' && Types.ObjectId.isValid(req.query.establishmentId)) {
+    filter.establishmentId = new Types.ObjectId(req.query.establishmentId);
+  }
+
+  const [reservations, guests, rooms, restoOrders, serviceOrders, hkTasks] = await Promise.all([
+    HotelReservation.find({ ...filter, status: { $in: ['PENDING', 'CONFIRMED', 'CHECKED_IN'] } })
+      .sort({ checkInDate: 1 })
+      .lean(),
+    HotelGuest.find(filter).lean(),
+    HotelRoom.find(filter).sort({ floor: 1, roomNumber: 1 }).lean(),
+    HotelRestaurantOrder.find(filter).lean(),
+    HotelExtraServiceOrder.find(filter).lean(),
+    HotelHousekeepingTask.find(filter).sort({ createdAt: -1 }).limit(20).lean(),
+  ]);
+
+  const guestMap = new Map(guests.map((g) => [String(g._id), g]));
+  const enrich = (r: any) => {
+    const g = r.guestId ? guestMap.get(String(r.guestId)) : guests.find((x) => x.fullName === r.guestName);
+    const rResto = restoOrders
+      .filter((o) => o.reservationId && String(o.reservationId) === String(r._id))
+      .map((o) => ({ label: o.label, amount: o.totalAmount || 0, status: o.status }));
+    const rSvc = serviceOrders
+      .filter((s) => s.reservationId && String(s.reservationId) === String(r._id))
+      .map((s) => ({ label: s.serviceName, amount: s.amount || 0, status: s.status }));
+    const consumptions = [...rResto, ...rSvc];
+    const consumptionsTotal = consumptions.reduce((sum, c) => sum + c.amount, 0);
+    return {
+      ...r,
+      guestPhotoUrl: g?.photoUrl || '',
+      guestIdType: g?.idType || '',
+      guestIdNumber: canAccessSensitiveIdentity(req) ? (g?.idNumber || '') : maskIdentityField(g?.idNumber),
+      consumptions,
+      consumptionsTotal,
+    };
+  };
+
+  const arrivals = reservations
+    .filter((r) => r.status === 'PENDING' || r.status === 'CONFIRMED')
+    .map(enrich);
+  const departures = reservations
+    .filter((r) => r.status === 'CHECKED_IN')
+    .map(enrich);
+
+  res.locals.data = {
+    arrivals,
+    departures,
+    rooms,
+    housekeepingTasks: hkTasks,
+  };
+}
+
 export async function checkInReservation(req: Request, res: Response): Promise<void> {
   const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
   const existing = await HotelReservation.findOne({ _id: req.params.id, organizationId });
@@ -1682,10 +1737,79 @@ export async function checkInReservation(req: Request, res: Response): Promise<v
     throw new AppError('CONFLICT', 'Impossible de faire le check-in d’une réservation annulée.', 409);
   }
 
+  const body = (req.body || {}) as {
+    roomId?: string;
+    identityVerified?: boolean;
+    idType?: string;
+    idNumber?: string;
+    additionalDeposit?: number;
+    depositMethod?: 'CASH' | 'CARD' | 'MOBILE_MONEY' | 'BANK_TRANSFER';
+    actualCheckInAt?: string;
+    observations?: string;
+  };
+
+  const prevRoomId = existing.roomId;
+  if (body.roomId && Types.ObjectId.isValid(body.roomId) && (!prevRoomId || !prevRoomId.equals(body.roomId))) {
+    const newRoom = await HotelRoom.findOne({ _id: body.roomId, organizationId });
+    if (!newRoom) {
+      throw new AppError('NOT_FOUND', 'Chambre attribuée introuvable.', 404);
+    }
+    const conflict = await HotelReservation.findOne({
+      _id: { $ne: existing._id },
+      organizationId,
+      roomId: newRoom._id,
+      status: { $in: ['PENDING', 'CONFIRMED', 'CHECKED_IN'] },
+      checkInDate: { $lt: existing.checkOutDate },
+      checkOutDate: { $gt: existing.checkInDate },
+    }).lean();
+    if (conflict) {
+      throw new AppError('CONFLICT', `La chambre ${newRoom.roomNumber} est déjà occupée sur cette période.`, 409);
+    }
+    existing.roomId = newRoom._id;
+    existing.roomNumber = newRoom.roomNumber;
+  }
+
+  if (existing.guestId && (body.idType || body.idNumber)) {
+    await HotelGuest.updateOne(
+      { _id: existing.guestId, organizationId },
+      {
+        $set: {
+          ...(body.idType ? { idType: body.idType } : {}),
+          ...(body.idNumber ? { idNumber: body.idNumber } : {}),
+        },
+      },
+    );
+  }
+
+  const addDeposit = Math.max(0, Number(body.additionalDeposit) || 0);
+  if (addDeposit > 0) {
+    await HotelPayment.create({
+      organizationId,
+      establishmentId: existing.establishmentId,
+      reservationId: existing._id,
+      guestName: existing.guestName,
+      amount: addDeposit,
+      currency: existing.currency || 'FCFA',
+      method: body.depositMethod || 'CASH',
+      category: 'ROOM',
+      status: 'PAID',
+      paidAt: new Date(),
+    });
+    existing.paidAmount = (existing.paidAmount || 0) + addDeposit;
+    existing.depositAmount = (existing.depositAmount || 0) + addDeposit;
+    existing.balanceDue = Math.max(0, existing.totalAmount - existing.paidAmount);
+  }
+
+  const actualAt = body.actualCheckInAt ? new Date(body.actualCheckInAt) : new Date();
+  existing.identityVerified = body.identityVerified ?? true;
+  existing.actualCheckInAt = actualAt;
+  if (body.observations !== undefined) {
+    existing.checkInObservations = String(body.observations || '').trim();
+  }
   existing.status = 'CHECKED_IN';
   existing.history.push({
     action: 'CHECK_IN',
-    details: `Arrivée enregistrée pour la chambre ${existing.roomNumber || ''}`,
+    details: `Arrivée enregistrée à ${actualAt.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} — Ch. ${existing.roomNumber || ''}${existing.checkInObservations ? ` (${existing.checkInObservations})` : ''}`,
     actorName: req.user?.id || 'Réception',
     at: new Date(),
   });
@@ -1695,6 +1819,18 @@ export async function checkInReservation(req: Request, res: Response): Promise<v
     await HotelRoom.updateOne({ _id: existing.roomId, organizationId }, { $set: { status: 'OCCUPIED' } });
     await syncEstablishmentRoomCounts(organizationId, existing.establishmentId);
   }
+  if (prevRoomId && existing.roomId && !prevRoomId.equals(existing.roomId)) {
+    await syncRoomStatusAfterChange(organizationId, existing.establishmentId, prevRoomId);
+  }
+
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: existing.establishmentId,
+    type: 'CHECK_IN',
+    title: `Check-In Ch. ${existing.roomNumber || ''} — ${existing.guestName}`,
+    description: `Réf. ${existing.reference || existing._id}`,
+    severity: 'INFO',
+  });
 
   res.locals.data = existing.toObject();
 }
@@ -1706,21 +1842,92 @@ export async function checkOutReservation(req: Request, res: Response): Promise<
     throw new AppError('NOT_FOUND', 'Réservation introuvable.', 404);
   }
 
+  const body = (req.body || {}) as {
+    extraCharges?: Array<{ label: string; amount: number }>;
+    finalPaymentAmount?: number;
+    paymentMethod?: 'CASH' | 'CARD' | 'MOBILE_MONEY' | 'BANK_TRANSFER';
+    actualCheckOutAt?: string;
+    triggerCleaning?: boolean;
+  };
+
+  if (Array.isArray(body.extraCharges) && body.extraCharges.length > 0) {
+    const normalized = body.extraCharges
+      .filter((c) => c.label && Number(c.amount) > 0)
+      .map((c) => ({ label: String(c.label).trim(), amount: Number(c.amount) }));
+    const extraSum = normalized.reduce((s, c) => s + c.amount, 0);
+    existing.set('extraCharges', [...(existing.extraCharges || []), ...normalized]);
+    existing.extraChargesTotal = (existing.extraChargesTotal || 0) + extraSum;
+    existing.totalAmount = (existing.totalAmount || 0) + extraSum;
+  }
+
+  const finalPayment = Math.max(0, Number(body.finalPaymentAmount) || 0);
+  if (finalPayment > 0) {
+    await HotelPayment.create({
+      organizationId,
+      establishmentId: existing.establishmentId,
+      reservationId: existing._id,
+      guestName: existing.guestName,
+      amount: finalPayment,
+      currency: existing.currency || 'FCFA',
+      method: body.paymentMethod || 'CASH',
+      category: 'ROOM',
+      status: 'PAID',
+      paidAt: new Date(),
+    });
+    existing.paidAmount = (existing.paidAmount || 0) + finalPayment;
+  }
+
+  existing.balanceDue = Math.max(0, (existing.totalAmount || 0) - (existing.paidAmount || 0));
+  if (!existing.invoiceNumber) {
+    const d = new Date();
+    const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    existing.invoiceNumber = `FAC-${ymd}-${String(existing._id).slice(-4).toUpperCase()}`;
+  }
+
+  const actualOut = body.actualCheckOutAt ? new Date(body.actualCheckOutAt) : new Date();
+  existing.actualCheckOutAt = actualOut;
   existing.status = 'CHECKED_OUT';
   existing.history.push({
     action: 'CHECK_OUT',
-    details: `Départ clôturé pour la chambre ${existing.roomNumber || ''}`,
+    details: `Départ clôturé à ${actualOut.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} — Facture ${existing.invoiceNumber}`,
     actorName: req.user?.id || 'Réception',
     at: new Date(),
   });
   await existing.save();
 
+  let housekeepingTask = null;
   if (existing.roomId) {
     await HotelRoom.updateOne({ _id: existing.roomId, organizationId }, { $set: { status: 'CLEANING' } });
     await syncEstablishmentRoomCounts(organizationId, existing.establishmentId);
+
+    if (body.triggerCleaning !== false) {
+      housekeepingTask = await HotelHousekeepingTask.create({
+        organizationId,
+        establishmentId: existing.establishmentId,
+        roomId: existing.roomId,
+        roomNumber: existing.roomNumber || '—',
+        reservationId: existing._id,
+        taskType: 'CHECKOUT_CLEANING',
+        priority: 'HIGH',
+        status: 'PENDING',
+        notes: `Nettoyage suite au départ de ${existing.guestName} (${existing.invoiceNumber})`,
+      });
+    }
   }
 
-  res.locals.data = existing.toObject();
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: existing.establishmentId,
+    type: 'CHECK_OUT',
+    title: `Check-Out Ch. ${existing.roomNumber || ''} — ${existing.guestName}`,
+    description: `Facture ${existing.invoiceNumber} • Tâche ménage déclenchée`,
+    severity: 'INFO',
+  });
+
+  res.locals.data = {
+    ...existing.toObject(),
+    housekeepingTask,
+  };
 }
 
 export async function sendReservationConfirmationEmail(req: Request, res: Response): Promise<void> {

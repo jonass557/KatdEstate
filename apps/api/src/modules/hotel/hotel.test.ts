@@ -285,11 +285,35 @@ describe('Gestion des établissements hôteliers', () => {
     expect(emailRes.status).toBe(200);
     expect(emailRes.body.data.sent).toBe(true);
 
-    // Check-In -> Check-Out
-    const ci = await api().post(`${base}/reservations/${resId}/check-in`).set(authed(owner)).send({});
+    // Check-In enrichi -> Check-Out avec frais extra + facture + tâche nettoyage
+    const receptionBefore = await api().get(`${base}/reception?establishmentId=${estId}`).set(authed(owner));
+    expect(receptionBefore.status).toBe(200);
+    expect(receptionBefore.body.data.arrivals.length).toBeGreaterThanOrEqual(1);
+
+    const ci = await api()
+      .post(`${base}/reservations/${resId}/check-in`)
+      .set(authed(owner))
+      .send({
+        identityVerified: true,
+        idType: 'CNI',
+        idNumber: 'CI-998877',
+        observations: 'Client VIP arrivé à 14h15',
+      });
     expect(ci.body.data.status).toBe('CHECKED_IN');
-    const co = await api().post(`${base}/reservations/${resId}/check-out`).set(authed(owner)).send({});
+    expect(ci.body.data.identityVerified).toBe(true);
+
+    const co = await api()
+      .post(`${base}/reservations/${resId}/check-out`)
+      .set(authed(owner))
+      .send({
+        extraCharges: [{ label: 'Mini-bar', amount: 5000 }],
+        finalPaymentAmount: 105000,
+        paymentMethod: 'CASH',
+        triggerCleaning: true,
+      });
     expect(co.body.data.status).toBe('CHECKED_OUT');
+    expect(co.body.data.invoiceNumber).toMatch(/^FAC-/);
+    expect(co.body.data.housekeepingTask?.taskType).toBe('CHECKOUT_CLEANING');
 
     // CRM Client : fiche détaillée (réservations, séjours, factures, paiements), note interne et anonymisation
     const guestId = guest.body.data._id as string;
