@@ -276,6 +276,7 @@ const hotelHousekeepingTaskSchema = new Schema(
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
     roomId: { type: Schema.Types.ObjectId, ref: 'HotelRoom', required: true, index: true },
     roomNumber: { type: String, trim: true, required: true },
+    floor: { type: String, trim: true, default: '' },
     reservationId: { type: Schema.Types.ObjectId, ref: 'HotelReservation' },
     taskType: {
       type: String,
@@ -289,12 +290,64 @@ const hotelHousekeepingTaskSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'IN_PROGRESS', 'DONE'],
+      enum: ['PENDING', 'IN_PROGRESS', 'INSPECTION', 'DONE'],
       default: 'PENDING',
       index: true,
     },
     assignedTo: { type: String, trim: true, default: '' },
+    dueDate: { type: Date },
+    checklistProgress: { type: Number, min: 0, max: 100, default: 0 },
     notes: { type: String, trim: true, default: '' },
+    observations: { type: String, trim: true, default: '' },
+    damagedEquipment: {
+      type: [
+        new Schema(
+          {
+            item: { type: String, required: true, trim: true },
+            description: { type: String, trim: true, default: '' },
+            reportedAt: { type: Date, default: () => new Date() },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
+    lostAndFound: {
+      type: [
+        new Schema(
+          {
+            item: { type: String, required: true, trim: true },
+            location: { type: String, trim: true, default: '' },
+            foundAt: { type: Date, default: () => new Date() },
+            claimed: { type: Boolean, default: false },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
+    maintenanceRequested: { type: Boolean, default: false },
+    maintenanceDetails: { type: String, trim: true, default: '' },
+    maintenanceResolved: { type: Boolean, default: false },
+    managerNotified: { type: Boolean, default: false },
+    managerNotifiedAt: { type: Date },
+    inspectedBy: { type: String, trim: true, default: '' },
+    inspectedAt: { type: Date },
+    completedAt: { type: Date },
+    history: {
+      type: [
+        new Schema(
+          {
+            action: { type: String, required: true, trim: true },
+            actor: { type: String, trim: true, default: 'Système' },
+            note: { type: String, trim: true, default: '' },
+            at: { type: Date, default: () => new Date() },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
   },
   { timestamps: true },
 );

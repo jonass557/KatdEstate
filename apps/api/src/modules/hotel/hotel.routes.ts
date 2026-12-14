@@ -510,5 +510,35 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.updateServiceBookingStatus),
   );
 
+  // ── Housekeeping Routes (PROMPT 10) ───────────────────────────
+  router.get(
+    '/housekeeping/overview',
+    requirePermission('properties.view'),
+    respond(service.getHousekeepingOverview),
+  );
+  router.post(
+    '/housekeeping/tasks',
+    requirePermission('properties.create'),
+    respond(service.createHousekeepingTask),
+  );
+  router.patch(
+    '/housekeeping/tasks/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateHousekeepingTask),
+  );
+  router.post(
+    '/housekeeping/tasks/:id/incidents',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.reportHousekeepingIncident),
+  );
+  router.delete(
+    '/housekeeping/tasks/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteHousekeepingTask),
+  );
+
   return router;
 }

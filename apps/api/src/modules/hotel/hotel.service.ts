@@ -3439,3 +3439,326 @@ export async function updateServiceBookingStatus(req: Request, res: Response): P
   await booking.save();
   res.locals.data = booking.toObject();
 }
+
+// ─── HOUSEKEEPING & ENTRETIEN DES CHAMBRES (PROMPT 10) ──────────────────────
+
+async function syncRoomStatusAfterHousekeeping(
+  organizationId: Types.ObjectId,
+  roomId: Types.ObjectId,
+): Promise<string | undefined> {
+  const room = await HotelRoom.findOne({ _id: roomId, organizationId });
+  if (!room) return undefined;
+  if (room.status === 'OCCUPIED' || room.status === 'RESERVED') {
+    return room.status;
+  }
+  const openTasks = await HotelHousekeepingTask.find({
+    organizationId,
+    roomId,
+    status: { $ne: 'DONE' },
+  }).lean();
+
+  const hasUnresolvedMaintenance = await HotelHousekeepingTask.exists({
+    organizationId,
+    roomId,
+    maintenanceRequested: true,
+    maintenanceResolved: { $ne: true },
+  });
+
+  if (hasUnresolvedMaintenance) {
+    room.status = 'MAINTENANCE';
+  } else if (openTasks.length > 0) {
+    room.status = 'CLEANING';
+  } else if (room.status === 'CLEANING' || room.status === 'MAINTENANCE') {
+    room.status = 'AVAILABLE';
+  }
+  await room.save();
+  return room.status;
+}
+
+export async function getHousekeepingOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const estIdParam = req.query.establishmentId as string | undefined;
+
+  const estFilter: Record<string, unknown> = { organizationId, status: { $ne: 'ARCHIVED' } };
+  if (estIdParam && Types.ObjectId.isValid(estIdParam)) {
+    estFilter._id = new Types.ObjectId(estIdParam);
+  }
+  const establishment = await HotelEstablishment.findOne(estFilter).sort({ createdAt: 1 }).lean();
+  const estId = establishment?._id;
+  const baseFilter: Record<string, unknown> = { organizationId, ...(estId ? { establishmentId: estId } : {}) };
+
+  const [tasks, rooms, todayDepartures] = await Promise.all([
+    HotelHousekeepingTask.find(baseFilter).sort({ createdAt: -1 }).limit(250).lean(),
+    HotelRoom.find(baseFilter).select('roomNumber floor status categoryName').sort({ roomNumber: 1 }).lean(),
+    HotelReservation.find({
+      organizationId,
+      ...(estId ? { establishmentId: estId } : {}),
+      status: { $in: ['CHECKED_IN', 'CHECKED_OUT'] },
+    })
+      .select('reference guestName roomNumber roomId checkOutDate actualCheckOutAt status')
+      .sort({ checkOutDate: -1 })
+      .limit(40)
+      .lean(),
+  ]);
+
+  const stats = {
+    pendingCount: tasks.filter((t) => t.status === 'PENDING').length,
+    inProgressCount: tasks.filter((t) => t.status === 'IN_PROGRESS').length,
+    inspectionCount: tasks.filter((t) => t.status === 'INSPECTION').length,
+    doneCount: tasks.filter((t) => t.status === 'DONE').length,
+    cleaningRoomsCount: rooms.filter((r) => r.status === 'CLEANING' || r.status === 'MAINTENANCE').length,
+    maintenanceAlertsCount: tasks.filter((t) => t.maintenanceRequested && !t.maintenanceResolved).length,
+  };
+
+  res.locals.data = {
+    establishment,
+    tasks,
+    rooms,
+    todayDepartures,
+    stats,
+  };
+}
+
+export async function createHousekeepingTask(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    roomId: string;
+    taskType?: 'CHECKOUT_CLEANING' | 'DAILY_CLEANING' | 'DEEP_CLEANING' | 'MAINTENANCE';
+    priority?: 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
+    assignedTo?: string;
+    dueDate?: string;
+    notes?: string;
+    reservationId?: string;
+  };
+
+  if (!body.roomId || !Types.ObjectId.isValid(body.roomId)) {
+    throw new AppError('VALIDATION_ERROR', 'Veuillez sélectionner une chambre valide.', 422);
+  }
+  const room = await HotelRoom.findOne({ _id: body.roomId, organizationId });
+  if (!room) {
+    throw new AppError('NOT_FOUND', 'Chambre introuvable.', 404);
+  }
+
+  const actor = (req as any).user?.email || 'Superviseur';
+  const taskType = body.taskType || 'CHECKOUT_CLEANING';
+  const created = await HotelHousekeepingTask.create({
+    organizationId,
+    establishmentId: room.establishmentId,
+    roomId: room._id,
+    roomNumber: room.roomNumber,
+    floor: String(room.floor ?? ''),
+    reservationId:
+      body.reservationId && Types.ObjectId.isValid(body.reservationId)
+        ? new Types.ObjectId(body.reservationId)
+        : undefined,
+    taskType,
+    priority: body.priority || 'HIGH',
+    status: 'PENDING',
+    assignedTo: body.assignedTo?.trim() || '',
+    dueDate: body.dueDate ? new Date(body.dueDate) : undefined,
+    checklistProgress: 0,
+    notes: body.notes?.trim() || '',
+    maintenanceRequested: taskType === 'MAINTENANCE',
+    maintenanceDetails: taskType === 'MAINTENANCE' ? body.notes?.trim() || 'Maintenance demandée' : '',
+    history: [
+      {
+        action: 'Tâche créée',
+        actor,
+        note: body.assignedTo ? `Assignée à ${body.assignedTo}` : 'En attente d’attribution',
+        at: new Date(),
+      },
+    ],
+  });
+
+  await syncRoomStatusAfterHousekeeping(organizationId, room._id);
+
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: room.establishmentId,
+    type: 'HOUSEKEEPING',
+    title: `Tâche Housekeeping — Ch. ${room.roomNumber}`,
+    description: `${taskType} • Priorité ${body.priority || 'HIGH'}${body.assignedTo ? ` • Agent : ${body.assignedTo}` : ''}`,
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateHousekeepingTask(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const task = await HotelHousekeepingTask.findOne({ _id: req.params.id, organizationId });
+  if (!task) {
+    throw new AppError('NOT_FOUND', 'Tâche introuvable.', 404);
+  }
+
+  const body = req.body as Record<string, any>;
+  const actor = body.actorName || (req as any).user?.email || 'Agent';
+
+  if (typeof body.assignedTo === 'string' && body.assignedTo !== task.assignedTo) {
+    task.assignedTo = body.assignedTo.trim();
+    task.history.push({
+      action: 'Attribution agent',
+      actor,
+      note: task.assignedTo || 'Non assignée',
+      at: new Date(),
+    });
+  }
+  if (['LOW', 'MEDIUM', 'HIGH', 'URGENT'].includes(body.priority)) {
+    task.priority = body.priority;
+  }
+  if (body.dueDate) {
+    task.dueDate = new Date(body.dueDate);
+  }
+  if (typeof body.observations === 'string') {
+    task.observations = body.observations.trim();
+  }
+  if (typeof body.notes === 'string') {
+    task.notes = body.notes.trim();
+  }
+  if (body.checklistProgress !== undefined) {
+    task.checklistProgress = Math.min(100, Math.max(0, Number(body.checklistProgress) || 0));
+  }
+  if (body.maintenanceResolved === true) {
+    task.maintenanceResolved = true;
+    task.history.push({
+      action: 'Intervention technique clôturée',
+      actor,
+      note: 'Maintenance validée',
+      at: new Date(),
+    });
+  }
+
+  if (['PENDING', 'IN_PROGRESS', 'INSPECTION', 'DONE'].includes(body.status) && body.status !== task.status) {
+    if (body.status === 'DONE' && task.maintenanceRequested && !task.maintenanceResolved) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Impossible de clôturer tant que l’intervention technique n’est pas résolue.',
+        422,
+      );
+    }
+    task.status = body.status;
+    if (body.status === 'IN_PROGRESS' && task.checklistProgress < 25) {
+      task.checklistProgress = 40;
+    } else if (body.status === 'INSPECTION') {
+      task.checklistProgress = 85;
+    } else if (body.status === 'DONE') {
+      task.checklistProgress = 100;
+      task.completedAt = new Date();
+      task.inspectedBy = actor;
+      task.inspectedAt = new Date();
+    }
+    task.history.push({
+      action: `Statut → ${body.status}`,
+      actor,
+      note: body.observations || '',
+      at: new Date(),
+    });
+  }
+
+  await task.save();
+  const roomStatus = await syncRoomStatusAfterHousekeeping(organizationId, task.roomId);
+
+  res.locals.data = {
+    task: task.toObject(),
+    roomStatus,
+  };
+}
+
+export async function reportHousekeepingIncident(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const task = await HotelHousekeepingTask.findOne({ _id: req.params.id, organizationId });
+  if (!task) {
+    throw new AppError('NOT_FOUND', 'Tâche introuvable.', 404);
+  }
+
+  const body = req.body as {
+    kind: 'DAMAGED_EQUIPMENT' | 'LOST_AND_FOUND' | 'MAINTENANCE_REQUEST' | 'NOTIFY_MANAGER';
+    item?: string;
+    description?: string;
+    location?: string;
+    actorName?: string;
+  };
+  const actor = body.actorName || (req as any).user?.email || 'Agent Housekeeping';
+
+  if (body.kind === 'DAMAGED_EQUIPMENT' && body.item?.trim()) {
+    task.damagedEquipment.push({
+      item: body.item.trim(),
+      description: body.description?.trim() || '',
+      reportedAt: new Date(),
+    });
+    task.managerNotified = true;
+    task.managerNotifiedAt = new Date();
+    task.history.push({
+      action: `Équipement endommagé : ${body.item.trim()}`,
+      actor,
+      note: body.description?.trim() || '',
+      at: new Date(),
+    });
+  } else if (body.kind === 'LOST_AND_FOUND' && body.item?.trim()) {
+    task.lostAndFound.push({
+      item: body.item.trim(),
+      location: body.location?.trim() || `Chambre ${task.roomNumber}`,
+      foundAt: new Date(),
+      claimed: false,
+    });
+    task.managerNotified = true;
+    task.managerNotifiedAt = new Date();
+    task.history.push({
+      action: `Objet oublié signalé : ${body.item.trim()}`,
+      actor,
+      note: body.location?.trim() || '',
+      at: new Date(),
+    });
+  } else if (body.kind === 'MAINTENANCE_REQUEST') {
+    task.maintenanceRequested = true;
+    task.maintenanceResolved = false;
+    task.maintenanceDetails = body.description?.trim() || body.item?.trim() || 'Intervention technique requise';
+    task.managerNotified = true;
+    task.managerNotifiedAt = new Date();
+    task.history.push({
+      action: 'Intervention technique demandée',
+      actor,
+      note: task.maintenanceDetails,
+      at: new Date(),
+    });
+  } else if (body.kind === 'NOTIFY_MANAGER') {
+    task.managerNotified = true;
+    task.managerNotifiedAt = new Date();
+    task.history.push({
+      action: 'Responsable notifié',
+      actor,
+      note: body.description?.trim() || 'Notification envoyée au responsable',
+      at: new Date(),
+    });
+  } else {
+    throw new AppError('VALIDATION_ERROR', 'Type de signalement invalide ou champs manquants.', 422);
+  }
+
+  await task.save();
+  const roomStatus = await syncRoomStatusAfterHousekeeping(organizationId, task.roomId);
+
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: task.establishmentId,
+    type: 'HOUSEKEEPING',
+    severity: body.kind === 'MAINTENANCE_REQUEST' || body.kind === 'DAMAGED_EQUIPMENT' ? 'ALERT' : 'WARNING',
+    title: `Housekeeping Ch. ${task.roomNumber} — ${body.kind}`,
+    description: body.item || body.description || 'Signalement housekeeping',
+  });
+
+  res.locals.data = {
+    task: task.toObject(),
+    roomStatus,
+  };
+}
+
+export async function deleteHousekeepingTask(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelHousekeepingTask.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Tâche introuvable.', 404);
+  }
+  await syncRoomStatusAfterHousekeeping(organizationId, deleted.roomId);
+  res.locals.data = { deleted: true, id: req.params.id };
+}

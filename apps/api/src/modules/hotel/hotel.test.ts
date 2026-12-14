@@ -501,4 +501,51 @@ describe('Gestion des établissements hôteliers', () => {
     expect(overview.status).toBe(200);
     expect(overview.body.data.stats.totalRevenue).toBe(50000);
   });
+
+  it('gère le Kanban housekeeping, les signalements et la libération de chambre après validation', async () => {
+    const owner = await registerHotelOwner('hk-owner@kadt.test');
+
+    const estRes = await api()
+      .post(`${base}/establishments`)
+      .set(authed(owner))
+      .send({ name: 'Hôtel Émeraude', type: 'HOTEL', city: 'Abidjan', country: 'CI' });
+    expect(estRes.status).toBe(201);
+    const estId = estRes.body.data._id;
+
+    const roomRes = await api()
+      .post(`${base}/rooms`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, roomNumber: '305', floor: 3, pricePerNight: 45000 });
+    expect(roomRes.status).toBe(201);
+    const roomId = roomRes.body.data._id;
+
+    const taskRes = await api()
+      .post(`${base}/housekeeping/tasks`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        roomId,
+        taskType: 'CHECKOUT_CLEANING',
+        priority: 'URGENT',
+        assignedTo: 'Mariam',
+      });
+    expect(taskRes.status).toBe(201);
+    const taskId = taskRes.body.data._id;
+
+    // Signalement maintenance bloque la libération
+    const incRes = await api()
+      .post(`${base}/housekeeping/tasks/${taskId}/incidents`)
+      .set(authed(owner))
+      .send({ kind: 'MAINTENANCE_REQUEST', item: 'Climatiseur', description: 'Fuite eau' });
+    expect(incRes.status).toBe(200);
+    expect(incRes.body.data.roomStatus).toBe('MAINTENANCE');
+
+    // Résolution maintenance + validation finale -> chambre AVAILABLE
+    const doneRes = await api()
+      .patch(`${base}/housekeeping/tasks/${taskId}`)
+      .set(authed(owner))
+      .send({ maintenanceResolved: true, status: 'DONE' });
+    expect(doneRes.status).toBe(200);
+    expect(doneRes.body.data.roomStatus).toBe('AVAILABLE');
+  });
 });
