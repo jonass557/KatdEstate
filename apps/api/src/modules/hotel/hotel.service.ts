@@ -15,13 +15,17 @@ import {
   HotelMenuCategory,
   HotelMenuItem,
   HotelPayment,
+  HotelPurchaseOrder,
   HotelReservation,
   HotelRestaurantOrder,
   HotelRestaurantTable,
   HotelRoom,
   HotelRoomCategory,
   HotelServiceItem,
+  HotelStockCategory,
   HotelStockItem,
+  HotelStockMovement,
+  HotelSupplier,
   HotelTaxSettings,
   type HotelEstablishmentStatus,
   type HotelEstablishmentType,
@@ -2948,8 +2952,22 @@ export async function createRestaurantOrder(req: Request, res: Response): Promis
           organizationId,
         });
         if (stockDoc) {
-          stockDoc.quantity = Math.max(0, stockDoc.quantity - ing.quantityUsed * qty);
+          const prevQty = stockDoc.quantity;
+          const deducted = ing.quantityUsed * qty;
+          stockDoc.quantity = Math.max(0, prevQty - deducted);
           await stockDoc.save();
+          await HotelStockMovement.create({
+            organizationId,
+            establishmentId: estId,
+            stockItemId: stockDoc._id,
+            stockItemName: stockDoc.name,
+            movementType: 'RESTAURANT_AUTO',
+            quantity: deducted,
+            previousQty: prevQty,
+            newQty: stockDoc.quantity,
+            reason: `Commande restaurant (${dbItem.name} x${qty})`,
+            actorName: 'Restaurant POS',
+          });
         }
       }
     }
@@ -4093,4 +4111,366 @@ export async function getMyHotelAccess(req: Request, res: Response): Promise<voi
     establishmentIds: emp.establishmentIds.map((id) => id.toString()),
     status: emp.status,
   };
+}
+
+// ─── STOCKS, FOURNISSEURS & APPROVISIONNEMENTS (PROMPT 12) ───────────────────
+
+function computeStockStatus(quantity: number, minThreshold: number): 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK' {
+  if (quantity <= 0) return 'OUT_OF_STOCK';
+  if (quantity <= minThreshold) return 'LOW_STOCK';
+  return 'IN_STOCK';
+}
+
+export async function getStocksOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const estIdParam = req.query.establishmentId as string | undefined;
+
+  const estFilter: Record<string, unknown> = { organizationId, status: { $ne: 'ARCHIVED' } };
+  if (estIdParam && Types.ObjectId.isValid(estIdParam)) {
+    estFilter._id = new Types.ObjectId(estIdParam);
+  }
+  const establishment = await HotelEstablishment.findOne(estFilter).sort({ createdAt: 1 }).lean();
+  const estId = establishment?._id;
+  const baseFilter: Record<string, unknown> = { organizationId, ...(estId ? { establishmentId: estId } : {}) };
+
+  const [categories, rawItems, suppliers, movements, purchaseOrders] = await Promise.all([
+    HotelStockCategory.find(baseFilter).sort({ name: 1 }).lean(),
+    HotelStockItem.find(baseFilter).sort({ name: 1 }).lean(),
+    HotelSupplier.find(baseFilter).sort({ name: 1 }).lean(),
+    HotelStockMovement.find(baseFilter).sort({ createdAt: -1 }).limit(150).lean(),
+    HotelPurchaseOrder.find(baseFilter).sort({ createdAt: -1 }).limit(100).lean(),
+  ]);
+
+  const items = rawItems.map((it) => ({
+    ...it,
+    status: computeStockStatus(it.quantity, it.minThreshold),
+  }));
+
+  const stats = {
+    totalProducts: items.length,
+    inStockCount: items.filter((i) => i.status === 'IN_STOCK').length,
+    lowStockCount: items.filter((i) => i.status === 'LOW_STOCK').length,
+    outOfStockCount: items.filter((i) => i.status === 'OUT_OF_STOCK').length,
+    totalStockValue: items.reduce((s, i) => s + i.quantity * (i.unitCost || 0), 0),
+    pendingOrdersCount: purchaseOrders.filter((po) => po.status === 'ORDERED' || po.status === 'IN_TRANSIT').length,
+  };
+
+  res.locals.data = {
+    establishment,
+    categories,
+    items,
+    suppliers,
+    movements,
+    purchaseOrders,
+    stats,
+  };
+}
+
+export async function createStockCategory(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const { establishmentId, name, kind } = req.body as {
+    establishmentId?: string;
+    name: string;
+    kind?: 'FOOD' | 'BEVERAGE' | 'CLEANING' | 'CONSUMABLE' | 'MAINTENANCE' | 'OTHER';
+  };
+  if (!name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom de la catégorie est requis.', 422);
+  }
+  const estId =
+    establishmentId && Types.ObjectId.isValid(establishmentId)
+      ? new Types.ObjectId(establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const created = await HotelStockCategory.create({
+    organizationId,
+    establishmentId: estId,
+    name: name.trim(),
+    kind: kind || 'FOOD',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function deleteStockCategory(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelStockCategory.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Catégorie introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function updateStockItem(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const item = await HotelStockItem.findOne({ _id: req.params.id, organizationId });
+  if (!item) {
+    throw new AppError('NOT_FOUND', 'Produit en stock introuvable.', 404);
+  }
+  const body = req.body as Record<string, any>;
+  if (typeof body.name === 'string' && body.name.trim()) item.name = body.name.trim();
+  if (typeof body.sku === 'string') item.sku = body.sku.trim();
+  if (typeof body.category === 'string' && body.category.trim()) item.category = body.category.trim();
+  if (typeof body.unit === 'string' && body.unit.trim()) item.unit = body.unit.trim();
+  if (body.minThreshold !== undefined) item.minThreshold = Math.max(0, Number(body.minThreshold) || 0);
+  if (body.unitCost !== undefined) item.unitCost = Math.max(0, Number(body.unitCost) || 0);
+  if (typeof body.location === 'string') item.location = body.location.trim();
+  if (body.supplierId && Types.ObjectId.isValid(body.supplierId)) {
+    const sup = await HotelSupplier.findOne({ _id: body.supplierId, organizationId }).lean();
+    if (sup) {
+      item.supplierId = sup._id;
+      item.supplierName = sup.name;
+    }
+  }
+  await item.save();
+  res.locals.data = {
+    ...item.toObject(),
+    status: computeStockStatus(item.quantity, item.minThreshold),
+  };
+}
+
+export async function deleteStockItem(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelStockItem.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Produit en stock introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function recordStockMovement(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    stockItemId: string;
+    movementType: 'IN' | 'OUT' | 'LOSS';
+    quantity: number;
+    reason?: string;
+    reference?: string;
+  };
+  if (!body.stockItemId || !Types.ObjectId.isValid(body.stockItemId)) {
+    throw new AppError('VALIDATION_ERROR', 'Produit invalide.', 422);
+  }
+  const qty = Math.max(0.01, Number(body.quantity) || 0);
+  if (!['IN', 'OUT', 'LOSS'].includes(body.movementType) || qty <= 0) {
+    throw new AppError('VALIDATION_ERROR', 'Type de mouvement ou quantité invalide.', 422);
+  }
+
+  const item = await HotelStockItem.findOne({ _id: body.stockItemId, organizationId });
+  if (!item) {
+    throw new AppError('NOT_FOUND', 'Produit introuvable.', 404);
+  }
+
+  const previousQty = item.quantity;
+  const newQty =
+    body.movementType === 'IN' ? previousQty + qty : Math.max(0, previousQty - qty);
+  item.quantity = newQty;
+  await item.save();
+
+  const actor = (req as any).user?.email || 'Gestionnaire Stock';
+  const movement = await HotelStockMovement.create({
+    organizationId,
+    establishmentId: item.establishmentId,
+    stockItemId: item._id,
+    stockItemName: item.name,
+    movementType: body.movementType,
+    quantity: qty,
+    previousQty,
+    newQty,
+    reason: body.reason?.trim() || '',
+    reference: body.reference?.trim() || '',
+    actorName: actor,
+  });
+
+  if (newQty <= item.minThreshold) {
+    await HotelActivityLog.create({
+      organizationId,
+      establishmentId: item.establishmentId,
+      type: 'STOCK',
+      severity: newQty <= 0 ? 'ALERT' : 'WARNING',
+      title: newQty <= 0 ? `Rupture de stock : ${item.name}` : `Stock faible : ${item.name}`,
+      description: `Quantité restante : ${newQty} ${item.unit} (seuil : ${item.minThreshold})`,
+    });
+  }
+
+  res.status(201);
+  res.locals.data = {
+    movement: movement.toObject(),
+    item: {
+      ...item.toObject(),
+      status: computeStockStatus(item.quantity, item.minThreshold),
+    },
+  };
+}
+
+export async function createSupplier(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    name: string;
+    contactName?: string;
+    phone?: string;
+    email?: string;
+    category?: string;
+    address?: string;
+  };
+  if (!body.name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom du fournisseur est requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const created = await HotelSupplier.create({
+    organizationId,
+    establishmentId: estId,
+    name: body.name.trim(),
+    contactName: body.contactName?.trim() || '',
+    phone: body.phone?.trim() || '',
+    email: body.email?.trim().toLowerCase() || '',
+    category: body.category?.trim() || 'Alimentaire',
+    address: body.address?.trim() || '',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function deleteSupplier(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelSupplier.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Fournisseur introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function createPurchaseOrder(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    supplierId?: string;
+    supplierName?: string;
+    expectedDeliveryDate?: string;
+    notes?: string;
+    items: Array<{ stockItemId: string; quantity: number; unitCost?: number }>;
+  };
+
+  if (!Array.isArray(body.items) || body.items.length === 0) {
+    throw new AppError('VALIDATION_ERROR', 'La commande fournisseur doit contenir au moins un produit.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+
+  let supplierName = body.supplierName?.trim() || 'Fournisseur';
+  let supplierObjectId: Types.ObjectId | undefined;
+  if (body.supplierId && Types.ObjectId.isValid(body.supplierId)) {
+    const sup = await HotelSupplier.findOne({ _id: body.supplierId, organizationId }).lean();
+    if (sup) {
+      supplierObjectId = sup._id;
+      supplierName = sup.name;
+    }
+  }
+
+  const itemIds = body.items
+    .map((i) => i.stockItemId)
+    .filter((id) => Types.ObjectId.isValid(id))
+    .map((id) => new Types.ObjectId(id));
+  const dbItems = await HotelStockItem.find({ _id: { $in: itemIds }, organizationId }).lean();
+  const itemMap = new Map(dbItems.map((i) => [i._id.toString(), i]));
+
+  const resolvedItems = body.items
+    .map((raw) => {
+      const db = itemMap.get(raw.stockItemId);
+      if (!db) return null;
+      const qty = Math.max(0.01, Number(raw.quantity) || 1);
+      const unitCost = raw.unitCost !== undefined ? Math.max(0, Number(raw.unitCost)) : db.unitCost || 0;
+      return {
+        stockItemId: db._id,
+        itemName: db.name,
+        quantity: qty,
+        unitCost,
+        total: Math.round(qty * unitCost),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  if (resolvedItems.length === 0) {
+    throw new AppError('VALIDATION_ERROR', 'Produits introuvables.', 422);
+  }
+
+  const totalAmount = resolvedItems.reduce((s, it) => s + it.total, 0);
+  const orderNumber = `PO-${Date.now().toString().slice(-6)}`;
+
+  const created = await HotelPurchaseOrder.create({
+    organizationId,
+    establishmentId: estId,
+    orderNumber,
+    supplierId: supplierObjectId,
+    supplierName,
+    items: resolvedItems,
+    totalAmount,
+    expectedDeliveryDate: body.expectedDeliveryDate ? new Date(body.expectedDeliveryDate) : undefined,
+    notes: body.notes?.trim() || '',
+    status: 'ORDERED',
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updatePurchaseOrderStatus(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const po = await HotelPurchaseOrder.findOne({ _id: req.params.id, organizationId });
+  if (!po) {
+    throw new AppError('NOT_FOUND', 'Commande fournisseur introuvable.', 404);
+  }
+  const { status } = req.body as {
+    status: 'DRAFT' | 'ORDERED' | 'IN_TRANSIT' | 'DELIVERED' | 'CANCELLED';
+  };
+  if (!['DRAFT', 'ORDERED', 'IN_TRANSIT', 'DELIVERED', 'CANCELLED'].includes(status)) {
+    throw new AppError('VALIDATION_ERROR', 'Statut invalide.', 422);
+  }
+
+  const wasDelivered = po.status === 'DELIVERED';
+  po.status = status;
+
+  // À la livraison (DELIVERED), incrémenter automatiquement les stocks et tracer les mouvements
+  if (status === 'DELIVERED' && !wasDelivered) {
+    po.deliveredAt = new Date();
+    const actor = (req as any).user?.email || 'Réception Livraison';
+    for (const line of po.items) {
+      const stockDoc = await HotelStockItem.findOne({ _id: line.stockItemId, organizationId });
+      if (stockDoc) {
+        const previousQty = stockDoc.quantity;
+        stockDoc.quantity = previousQty + line.quantity;
+        if (line.unitCost > 0) stockDoc.unitCost = line.unitCost;
+        await stockDoc.save();
+
+        await HotelStockMovement.create({
+          organizationId,
+          establishmentId: po.establishmentId,
+          stockItemId: stockDoc._id,
+          stockItemName: stockDoc.name,
+          movementType: 'PO_RECEIPT',
+          quantity: line.quantity,
+          previousQty,
+          newQty: stockDoc.quantity,
+          reason: `Livraison commande ${po.orderNumber}`,
+          reference: po.orderNumber,
+          actorName: actor,
+        });
+      }
+    }
+  }
+
+  await po.save();
+  res.locals.data = po.toObject();
 }

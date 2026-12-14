@@ -589,4 +589,57 @@ describe('Gestion des établissements hôteliers', () => {
     expect(disableRes.status).toBe(200);
     expect(disableRes.body.data.status).toBe('INACTIVE');
   });
+
+  it('gère les stocks, mouvements (entrée/sortie/perte), fournisseurs et livraison commande', async () => {
+    const owner = await registerHotelOwner('stocks-owner@kadt.test');
+
+    const estRes = await api()
+      .post(`${base}/establishments`)
+      .set(authed(owner))
+      .send({ name: 'Hôtel Horizon', type: 'HOTEL', city: 'Abidjan', country: 'CI' });
+    expect(estRes.status).toBe(201);
+    const estId = estRes.body.data._id;
+
+    const itemRes = await api()
+      .post(`${base}/restaurant/stock-items`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, name: 'Huile végétale', category: 'FOOD', unit: 'L', quantity: 5, minThreshold: 3, unitCost: 1500 });
+    expect(itemRes.status).toBe(201);
+    const itemId = itemRes.body.data._id;
+
+    const lossRes = await api()
+      .post(`${base}/stocks/movements`)
+      .set(authed(owner))
+      .send({ stockItemId: itemId, movementType: 'LOSS', quantity: 3, reason: 'Bidon percé' });
+    expect(lossRes.status).toBe(201);
+    expect(lossRes.body.data.item.quantity).toBe(2);
+    expect(lossRes.body.data.item.status).toBe('LOW_STOCK');
+
+    const supRes = await api()
+      .post(`${base}/stocks/suppliers`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, name: 'Distri Abidjan', category: 'Alimentaire' });
+    expect(supRes.status).toBe(201);
+
+    const poRes = await api()
+      .post(`${base}/stocks/purchase-orders`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        supplierId: supRes.body.data._id,
+        items: [{ stockItemId: itemId, quantity: 10, unitCost: 1400 }],
+      });
+    expect(poRes.status).toBe(201);
+
+    const delRes = await api()
+      .patch(`${base}/stocks/purchase-orders/${poRes.body.data._id}/status`)
+      .set(authed(owner))
+      .send({ status: 'DELIVERED' });
+    expect(delRes.status).toBe(200);
+
+    const overview = await api().get(`${base}/stocks/overview?establishmentId=${estId}`).set(authed(owner));
+    expect(overview.status).toBe(200);
+    expect(overview.body.data.items[0].quantity).toBe(12);
+    expect(overview.body.data.items[0].status).toBe('IN_STOCK');
+  });
 });

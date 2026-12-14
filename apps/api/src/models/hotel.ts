@@ -487,12 +487,16 @@ const hotelStockItemSchema = new Schema(
     organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
     name: { type: String, required: true, trim: true },
-    category: { type: String, default: 'KITCHEN', trim: true },
+    sku: { type: String, trim: true, default: '' },
+    category: { type: String, default: 'FOOD', trim: true },
     unit: { type: String, default: 'unité', trim: true },
     quantity: { type: Number, min: 0, default: 0 },
     minThreshold: { type: Number, min: 0, default: 5 },
     unitCost: { type: Number, min: 0, default: 0 },
     currency: { type: String, default: 'FCFA' },
+    supplierId: { type: Schema.Types.ObjectId, ref: 'HotelSupplier' },
+    supplierName: { type: String, trim: true, default: '' },
+    location: { type: String, trim: true, default: 'Magasin principal' },
   },
   { timestamps: true },
 );
@@ -503,6 +507,116 @@ export type HotelStockItemDocument = InferSchemaType<typeof hotelStockItemSchema
 export const HotelStockItem =
   (models.HotelStockItem as Model<HotelStockItemDocument>) ??
   model<HotelStockItemDocument>('HotelStockItem', hotelStockItemSchema);
+
+const hotelStockCategorySchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    name: { type: String, required: true, trim: true },
+    kind: {
+      type: String,
+      enum: ['FOOD', 'BEVERAGE', 'CLEANING', 'CONSUMABLE', 'MAINTENANCE', 'OTHER'],
+      default: 'FOOD',
+    },
+  },
+  { timestamps: true },
+);
+
+export type HotelStockCategoryDocument = InferSchemaType<typeof hotelStockCategorySchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelStockCategory =
+  (models.HotelStockCategory as Model<HotelStockCategoryDocument>) ??
+  model<HotelStockCategoryDocument>('HotelStockCategory', hotelStockCategorySchema);
+
+const hotelSupplierSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    name: { type: String, required: true, trim: true },
+    contactName: { type: String, trim: true, default: '' },
+    phone: { type: String, trim: true, default: '' },
+    email: { type: String, trim: true, lowercase: true, default: '' },
+    category: { type: String, trim: true, default: 'Alimentaire' },
+    address: { type: String, trim: true, default: '' },
+  },
+  { timestamps: true },
+);
+
+export type HotelSupplierDocument = InferSchemaType<typeof hotelSupplierSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelSupplier =
+  (models.HotelSupplier as Model<HotelSupplierDocument>) ??
+  model<HotelSupplierDocument>('HotelSupplier', hotelSupplierSchema);
+
+const hotelStockMovementSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    stockItemId: { type: Schema.Types.ObjectId, ref: 'HotelStockItem', required: true, index: true },
+    stockItemName: { type: String, required: true, trim: true },
+    movementType: {
+      type: String,
+      enum: ['IN', 'OUT', 'LOSS', 'RESTAURANT_AUTO', 'PO_RECEIPT'],
+      required: true,
+    },
+    quantity: { type: Number, min: 0.01, required: true },
+    previousQty: { type: Number, min: 0, default: 0 },
+    newQty: { type: Number, min: 0, default: 0 },
+    reason: { type: String, trim: true, default: '' },
+    reference: { type: String, trim: true, default: '' },
+    actorName: { type: String, trim: true, default: 'Système' },
+  },
+  { timestamps: true },
+);
+
+export type HotelStockMovementDocument = InferSchemaType<typeof hotelStockMovementSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelStockMovement =
+  (models.HotelStockMovement as Model<HotelStockMovementDocument>) ??
+  model<HotelStockMovementDocument>('HotelStockMovement', hotelStockMovementSchema);
+
+const purchaseOrderItemSubSchema = new Schema(
+  {
+    stockItemId: { type: Schema.Types.ObjectId, ref: 'HotelStockItem', required: true },
+    itemName: { type: String, required: true, trim: true },
+    quantity: { type: Number, min: 0.01, required: true },
+    unitCost: { type: Number, min: 0, default: 0 },
+    total: { type: Number, min: 0, default: 0 },
+  },
+  { _id: false },
+);
+
+const hotelPurchaseOrderSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    orderNumber: { type: String, required: true, trim: true },
+    supplierId: { type: Schema.Types.ObjectId, ref: 'HotelSupplier' },
+    supplierName: { type: String, trim: true, default: 'Fournisseur' },
+    items: { type: [purchaseOrderItemSubSchema], default: [] },
+    totalAmount: { type: Number, min: 0, default: 0 },
+    expectedDeliveryDate: { type: Date },
+    deliveredAt: { type: Date },
+    notes: { type: String, trim: true, default: '' },
+    status: {
+      type: String,
+      enum: ['DRAFT', 'ORDERED', 'IN_TRANSIT', 'DELIVERED', 'CANCELLED'],
+      default: 'ORDERED',
+      index: true,
+    },
+  },
+  { timestamps: true },
+);
+
+export type HotelPurchaseOrderDocument = InferSchemaType<typeof hotelPurchaseOrderSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelPurchaseOrder =
+  (models.HotelPurchaseOrder as Model<HotelPurchaseOrderDocument>) ??
+  model<HotelPurchaseOrderDocument>('HotelPurchaseOrder', hotelPurchaseOrderSchema);
 
 const hotelMenuCategorySchema = new Schema(
   {

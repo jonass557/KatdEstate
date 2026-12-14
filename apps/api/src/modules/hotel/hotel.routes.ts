@@ -574,5 +574,62 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.recordAttendance),
   );
 
+  // ── Stocks, Fournisseurs & Approvisionnements (PROMPT 12) ─────
+  router.get(
+    '/stocks/overview',
+    requirePermission('properties.view'),
+    respond(service.getStocksOverview),
+  );
+  router.post(
+    '/stocks/categories',
+    requirePermission('properties.update'),
+    respond(service.createStockCategory),
+  );
+  router.delete(
+    '/stocks/categories/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteStockCategory),
+  );
+  router.patch(
+    '/stocks/items/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateStockItem),
+  );
+  router.delete(
+    '/stocks/items/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteStockItem),
+  );
+  router.post(
+    '/stocks/movements',
+    requirePermission('properties.update'),
+    respond(service.recordStockMovement),
+  );
+  router.post(
+    '/stocks/suppliers',
+    requirePermission('properties.update'),
+    respond(service.createSupplier),
+  );
+  router.delete(
+    '/stocks/suppliers/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteSupplier),
+  );
+  router.post(
+    '/stocks/purchase-orders',
+    requirePermission('properties.create'),
+    respond(service.createPurchaseOrder),
+  );
+  router.patch(
+    '/stocks/purchase-orders/:id/status',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updatePurchaseOrderStatus),
+  );
+
   return router;
 }
