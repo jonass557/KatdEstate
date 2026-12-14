@@ -973,3 +973,58 @@ export type HotelAttendanceDocument = InferSchemaType<typeof hotelAttendanceSche
 export const HotelAttendance =
   (models.HotelAttendance as Model<HotelAttendanceDocument>) ??
   model<HotelAttendanceDocument>('HotelAttendance', hotelAttendanceSchema);
+
+const hotelExpenseCategorySchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    name: { type: String, required: true, trim: true, maxlength: 100 },
+    kind: {
+      type: String,
+      enum: ['FIXED', 'VARIABLE', 'SUPPLIER', 'TAX', 'OTHER'],
+      default: 'VARIABLE',
+    },
+  },
+  { timestamps: true },
+);
+
+export type HotelExpenseCategoryDocument = InferSchemaType<typeof hotelExpenseCategorySchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelExpenseCategory =
+  (models.HotelExpenseCategory as Model<HotelExpenseCategoryDocument>) ??
+  model<HotelExpenseCategoryDocument>('HotelExpenseCategory', hotelExpenseCategorySchema);
+
+const hotelExpenseSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    title: { type: String, required: true, trim: true, maxlength: 160 },
+    categoryName: { type: String, default: 'Charges générales', trim: true },
+    expenseType: {
+      type: String,
+      enum: ['OPERATIONAL', 'FIXED_CHARGE', 'SUPPLIER_INVOICE'],
+      default: 'OPERATIONAL',
+      index: true,
+    },
+    amount: { type: Number, min: 0, required: true },
+    currency: { type: String, default: 'FCFA' },
+    expenseDate: { type: Date, default: () => new Date(), index: true },
+    supplierName: { type: String, trim: true, default: '' },
+    invoiceRef: { type: String, trim: true, default: '' },
+    paymentStatus: {
+      type: String,
+      enum: ['PAID', 'PENDING'],
+      default: 'PAID',
+    },
+    notes: { type: String, trim: true, default: '' },
+  },
+  { timestamps: true },
+);
+
+export type HotelExpenseDocument = InferSchemaType<typeof hotelExpenseSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelExpense =
+  (models.HotelExpense as Model<HotelExpenseDocument>) ??
+  model<HotelExpenseDocument>('HotelExpense', hotelExpenseSchema);

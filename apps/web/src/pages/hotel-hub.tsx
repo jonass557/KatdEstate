@@ -30,6 +30,7 @@ import { ServicesManager } from '../components/hotel/ServicesManager';
 import { HousekeepingManager } from '../components/hotel/HousekeepingManager';
 import { HrManager } from '../components/hotel/HrManager';
 import { StocksManager } from '../components/hotel/StocksManager';
+import { AccountingManager } from '../components/hotel/AccountingManager';
 
 const HOTEL_MODULES: Record<
   string,
@@ -160,6 +161,8 @@ export function HotelModulePage() {
         <HrManager />
       ) : module === 'stocks' ? (
         <StocksManager />
+      ) : module === 'accounting' ? (
+        <AccountingManager />
       ) : (
         <Card className="border-border">
           <CardContent className="p-8 text-center space-y-4">

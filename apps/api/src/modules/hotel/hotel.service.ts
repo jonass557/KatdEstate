@@ -8,6 +8,8 @@ import {
   HotelAttendance,
   HotelEmployee,
   HotelEstablishment,
+  HotelExpense,
+  HotelExpenseCategory,
   HotelExtraServiceOrder,
   HotelGuest,
   HotelHousekeepingTask,
@@ -4473,4 +4475,420 @@ export async function updatePurchaseOrderStatus(req: Request, res: Response): Pr
 
   await po.save();
   res.locals.data = po.toObject();
+}
+
+// ─── COMPTABILITÉ & RAPPORTS FINANCIERS (PROMPT 13) ──────────────────────────
+
+async function computeAccountingSnapshot(params: {
+  organizationId: Types.ObjectId;
+  establishmentId?: string | undefined;
+  period?: string | undefined;
+  startDate?: string | undefined;
+  endDate?: string | undefined;
+  category?: string | undefined;
+}) {
+  const { organizationId, establishmentId, period = 'MONTHLY', startDate, endDate, category } = params;
+  const estFilter: Record<string, unknown> = { organizationId, status: { $ne: 'ARCHIVED' } };
+  if (establishmentId && Types.ObjectId.isValid(establishmentId)) {
+    estFilter._id = new Types.ObjectId(establishmentId);
+  }
+  const establishment = await HotelEstablishment.findOne(estFilter).sort({ createdAt: 1 }).lean();
+  const estId = establishment?._id;
+  const baseFilter: Record<string, unknown> = { organizationId, ...(estId ? { establishmentId: estId } : {}) };
+
+  const now = new Date();
+  let rangeStart = startDate ? new Date(startDate) : new Date(now.getFullYear(), now.getMonth(), 1);
+  let rangeEnd = endDate ? new Date(endDate) : new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+  if (!startDate && !endDate) {
+    if (period === 'DAILY') {
+      rangeStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+      rangeEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    } else if (period === 'ANNUAL') {
+      rangeStart = new Date(now.getFullYear(), 0, 1, 0, 0, 0);
+      rangeEnd = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
+    }
+  } else {
+    rangeEnd.setHours(23, 59, 59, 999);
+  }
+
+  const [
+    invoices,
+    payments,
+    reservations,
+    restaurantOrders,
+    serviceOrders,
+    expenseCategories,
+    allExpenses,
+    purchaseOrders,
+    taxSettings,
+  ] = await Promise.all([
+    HotelInvoice.find({
+      ...baseFilter,
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+      status: { $ne: 'CANCELLED' },
+    }).lean(),
+    HotelPayment.find({
+      ...baseFilter,
+      paidAt: { $gte: rangeStart, $lte: rangeEnd },
+      status: 'PAID',
+    }).lean(),
+    HotelReservation.find({
+      ...baseFilter,
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+      status: { $ne: 'CANCELLED' },
+    })
+      .select('roomSubtotal totalAmount createdAt')
+      .lean(),
+    HotelRestaurantOrder.find({
+      ...baseFilter,
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+    })
+      .select('totalAmount orderNumber guestName createdAt')
+      .lean(),
+    HotelExtraServiceOrder.find({
+      ...baseFilter,
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+      status: { $ne: 'CANCELLED' },
+    })
+      .select('amount serviceName guestName createdAt')
+      .lean(),
+    HotelExpenseCategory.find(baseFilter).sort({ name: 1 }).lean(),
+    HotelExpense.find({
+      ...baseFilter,
+      expenseDate: { $gte: rangeStart, $lte: rangeEnd },
+    })
+      .sort({ expenseDate: -1 })
+      .lean(),
+    HotelPurchaseOrder.find({
+      ...baseFilter,
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+      status: 'DELIVERED',
+    }).lean(),
+    HotelTaxSettings.findOne({ organizationId }).lean(),
+  ]);
+
+  const expenses =
+    category && category !== 'ALL'
+      ? allExpenses.filter((e) => e.categoryName === category || e.expenseType === category)
+      : allExpenses;
+
+  const invoicedRevenue = invoices.reduce((s, inv) => s + (inv.totalAmount || 0), 0);
+  const collectedGross = payments.filter((p) => !p.isRefund).reduce((s, p) => s + (p.amount || 0), 0);
+  const refundsTotal = payments.filter((p) => p.isRefund).reduce((s, p) => s + (p.amount || 0), 0);
+  const collectedRevenue = Math.max(0, collectedGross - refundsTotal);
+  const unpaidAmount = invoices
+    .filter((i) => i.status === 'UNPAID' || i.status === 'PARTIAL')
+    .reduce((s, i) => s + (i.balanceDue || 0), 0);
+  const taxCollected = invoices.reduce((s, i) => s + (i.taxAmount || 0), 0);
+
+  const roomsRevenue = reservations.reduce((s, r) => s + (r.roomSubtotal || r.totalAmount || 0), 0);
+  const restaurantRevenue = restaurantOrders.reduce((s, o) => s + (o.totalAmount || 0), 0);
+  const servicesRevenue = serviceOrders.reduce((s, sOrder) => s + (sOrder.amount || 0), 0);
+
+  const directExpensesTotal = expenses.reduce((s, e) => s + (e.amount || 0), 0);
+  const poExpensesTotal = purchaseOrders.reduce((s, po) => s + (po.totalAmount || 0), 0);
+  const totalExpenses = directExpensesTotal + (category && category !== 'ALL' ? 0 : poExpensesTotal);
+
+  const netProfit = collectedRevenue - totalExpenses;
+  const invoicedNetResult = invoicedRevenue - totalExpenses;
+
+  // Regroupement séries temporelles pour Recharts
+  const bucketMap = new Map<
+    string,
+    { label: string; invoiced: number; collected: number; expenses: number }
+  >();
+  const getBucketKey = (dt: Date) => {
+    const d = new Date(dt);
+    if (period === 'ANNUAL') {
+      return d.toLocaleDateString('fr-FR', { month: 'short', year: '2-digit' });
+    }
+    return d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' });
+  };
+
+  for (const inv of invoices) {
+    const k = getBucketKey(inv.createdAt);
+    const cur = bucketMap.get(k) || { label: k, invoiced: 0, collected: 0, expenses: 0 };
+    cur.invoiced += inv.totalAmount || 0;
+    bucketMap.set(k, cur);
+  }
+  for (const pay of payments) {
+    const k = getBucketKey(pay.paidAt || pay.createdAt);
+    const cur = bucketMap.get(k) || { label: k, invoiced: 0, collected: 0, expenses: 0 };
+    cur.collected += pay.isRefund ? -(pay.amount || 0) : pay.amount || 0;
+    bucketMap.set(k, cur);
+  }
+  for (const exp of expenses) {
+    const k = getBucketKey(exp.expenseDate || exp.createdAt);
+    const cur = bucketMap.get(k) || { label: k, invoiced: 0, collected: 0, expenses: 0 };
+    cur.expenses += exp.amount || 0;
+    bucketMap.set(k, cur);
+  }
+
+  const expenseBreakdownMap = new Map<string, number>();
+  for (const exp of expenses) {
+    const k = exp.categoryName || 'Autres';
+    expenseBreakdownMap.set(k, (expenseBreakdownMap.get(k) || 0) + (exp.amount || 0));
+  }
+  if (poExpensesTotal > 0 && (!category || category === 'ALL')) {
+    expenseBreakdownMap.set(
+      'Approvisionnements livrés',
+      (expenseBreakdownMap.get('Approvisionnements livrés') || 0) + poExpensesTotal,
+    );
+  }
+
+  const operations = [
+    ...invoices.map((i) => ({
+      id: i._id.toString(),
+      date: i.createdAt,
+      type: 'FACTURE',
+      label: `Facture ${i.invoiceNumber} — ${i.guestName}`,
+      category: 'Hébergement & Séjour',
+      amount: i.totalAmount || 0,
+      direction: 'IN',
+      status: i.status,
+    })),
+    ...payments.map((p) => ({
+      id: p._id.toString(),
+      date: p.paidAt || p.createdAt,
+      type: p.isRefund ? 'REMBOURSEMENT' : 'ENCAISSEMENT',
+      label: `${p.isRefund ? 'Remboursement' : 'Paiement'} ${p.method} — ${p.guestName}`,
+      category: p.category || 'ROOM',
+      amount: p.amount || 0,
+      direction: p.isRefund ? 'OUT' : 'IN',
+      status: p.status,
+    })),
+    ...expenses.map((e) => ({
+      id: e._id.toString(),
+      date: e.expenseDate || e.createdAt,
+      type: e.expenseType,
+      label: `${e.title}${e.supplierName ? ` (${e.supplierName})` : ''}`,
+      category: e.categoryName,
+      amount: e.amount || 0,
+      direction: 'OUT',
+      status: e.paymentStatus,
+    })),
+  ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  return {
+    establishment,
+    period,
+    rangeStart: rangeStart.toISOString(),
+    rangeEnd: rangeEnd.toISOString(),
+    taxSettings: taxSettings || { taxRate: 18, taxLabel: 'TVA', currency: 'FCFA' },
+    stats: {
+      invoicedRevenue,
+      collectedRevenue,
+      unpaidAmount,
+      totalExpenses,
+      netProfit,
+      invoicedNetResult,
+      taxCollected,
+      roomsRevenue,
+      restaurantRevenue,
+      servicesRevenue,
+    },
+    cashflowSeries: Array.from(bucketMap.values()),
+    revenueBreakdown: [
+      { name: 'Chambres', value: roomsRevenue },
+      { name: 'Restaurant', value: restaurantRevenue },
+      { name: 'Services', value: servicesRevenue },
+    ],
+    expenseBreakdown: Array.from(expenseBreakdownMap.entries()).map(([name, value]) => ({
+      name,
+      value,
+    })),
+    expenseCategories,
+    expenses,
+    operations,
+  };
+}
+
+export async function getAccountingOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const data = await computeAccountingSnapshot({
+    organizationId,
+    establishmentId: req.query.establishmentId as string | undefined,
+    period: req.query.period as string | undefined,
+    startDate: req.query.startDate as string | undefined,
+    endDate: req.query.endDate as string | undefined,
+    category: req.query.category as string | undefined,
+  });
+  res.locals.data = data;
+}
+
+export async function createExpenseCategory(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const { establishmentId, name, kind } = req.body as {
+    establishmentId?: string;
+    name: string;
+    kind?: 'FIXED' | 'VARIABLE' | 'SUPPLIER' | 'TAX' | 'OTHER';
+  };
+  if (!name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom de la catégorie est requis.', 422);
+  }
+  const estId =
+    establishmentId && Types.ObjectId.isValid(establishmentId)
+      ? new Types.ObjectId(establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const created = await HotelExpenseCategory.create({
+    organizationId,
+    establishmentId: estId,
+    name: name.trim(),
+    kind: kind || 'VARIABLE',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function deleteExpenseCategory(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelExpenseCategory.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Catégorie introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function createExpense(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    title: string;
+    categoryName?: string;
+    expenseType?: 'OPERATIONAL' | 'FIXED_CHARGE' | 'SUPPLIER_INVOICE';
+    amount: number;
+    expenseDate?: string;
+    supplierName?: string;
+    invoiceRef?: string;
+    paymentStatus?: 'PAID' | 'PENDING';
+    notes?: string;
+  };
+  if (!body.title?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le libellé de la dépense est requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+  const created = await HotelExpense.create({
+    organizationId,
+    establishmentId: estId,
+    title: body.title.trim(),
+    categoryName: body.categoryName?.trim() || 'Charges générales',
+    expenseType: body.expenseType || 'OPERATIONAL',
+    amount: Math.max(0, Number(body.amount) || 0),
+    expenseDate: body.expenseDate ? new Date(body.expenseDate) : new Date(),
+    supplierName: body.supplierName?.trim() || '',
+    invoiceRef: body.invoiceRef?.trim() || '',
+    paymentStatus: body.paymentStatus || 'PAID',
+    notes: body.notes?.trim() || '',
+  });
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function deleteExpense(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelExpense.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Dépense introuvable.', 404);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function exportAccountingPdf(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const snapshot = await computeAccountingSnapshot({
+    organizationId,
+    establishmentId: req.query.establishmentId as string | undefined,
+    period: req.query.period as string | undefined,
+    startDate: req.query.startDate as string | undefined,
+    endDate: req.query.endDate as string | undefined,
+    category: req.query.category as string | undefined,
+  });
+
+  const pdfBuffer = await renderPdf({
+    title: `Rapport Financier — ${snapshot.establishment?.name || 'KadtEstate'}`,
+    subtitle: `Période : ${snapshot.period} (${new Date(snapshot.rangeStart).toLocaleDateString('fr-FR')} - ${new Date(snapshot.rangeEnd).toLocaleDateString('fr-FR')})`,
+    sections: [
+      {
+        heading: 'Synthèse Financière',
+        lines: [
+          `Revenus facturés : ${snapshot.stats.invoicedRevenue.toLocaleString('fr-FR')} FCFA`,
+          `Encaissements nets : ${snapshot.stats.collectedRevenue.toLocaleString('fr-FR')} FCFA`,
+          `Impayés en cours : ${snapshot.stats.unpaidAmount.toLocaleString('fr-FR')} FCFA`,
+          `Dépenses totales : ${snapshot.stats.totalExpenses.toLocaleString('fr-FR')} FCFA`,
+          `Résultat net (encaissements - dépenses) : ${snapshot.stats.netProfit.toLocaleString('fr-FR')} FCFA`,
+          `Taxes collectées : ${snapshot.stats.taxCollected.toLocaleString('fr-FR')} FCFA`,
+        ],
+      },
+      {
+        heading: 'Revenus par Pôle',
+        lines: [
+          `Chambres : ${snapshot.stats.roomsRevenue.toLocaleString('fr-FR')} FCFA`,
+          `Restaurant : ${snapshot.stats.restaurantRevenue.toLocaleString('fr-FR')} FCFA`,
+          `Services supplémentaires : ${snapshot.stats.servicesRevenue.toLocaleString('fr-FR')} FCFA`,
+        ],
+      },
+    ],
+    table: {
+      columns: ['Date', 'Type', 'Libellé', 'Catégorie', 'Montant'],
+      rows: snapshot.operations.slice(0, 60).map((op) => [
+        new Date(op.date).toLocaleDateString('fr-FR'),
+        op.type,
+        op.label,
+        op.category,
+        `${op.direction === 'OUT' ? '-' : '+'}${op.amount.toLocaleString('fr-FR')} FCFA`,
+      ]),
+    },
+    footer: `Document comptable KadtEstate • Généré le ${new Date().toLocaleDateString('fr-FR')}`,
+  });
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="rapport-comptable-${snapshot.period.toLowerCase()}.pdf"`);
+  res.send(pdfBuffer);
+}
+
+export async function exportAccountingExcel(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const snapshot = await computeAccountingSnapshot({
+    organizationId,
+    establishmentId: req.query.establishmentId as string | undefined,
+    period: req.query.period as string | undefined,
+    startDate: req.query.startDate as string | undefined,
+    endDate: req.query.endDate as string | undefined,
+    category: req.query.category as string | undefined,
+  });
+
+  const escapeCsv = (val: string | number) => `"${String(val).replace(/"/g, '""')}"`;
+  const rows = [
+    ['Date', 'Type', 'Libellé', 'Catégorie', 'Sens', 'Montant (FCFA)', 'Statut'].map(escapeCsv).join(';'),
+    ...snapshot.operations.map((op) =>
+      [
+        new Date(op.date).toLocaleDateString('fr-FR'),
+        op.type,
+        op.label,
+        op.category,
+        op.direction,
+        op.amount,
+        op.status,
+      ]
+        .map(escapeCsv)
+        .join(';'),
+    ),
+  ];
+
+  const csvContent = `\uFEFF${rows.join('\r\n')}`;
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="comptabilite-${snapshot.period.toLowerCase()}.csv"`,
+  );
+  res.send(csvContent);
 }

@@ -642,4 +642,51 @@ describe('Gestion des établissements hôteliers', () => {
     expect(overview.body.data.items[0].quantity).toBe(12);
     expect(overview.body.data.items[0].status).toBe('IN_STOCK');
   });
+
+  it('gère la comptabilité, dépenses, charges fixes, résultat net et exports PDF/Excel', async () => {
+    const owner = await registerHotelOwner('accounting-owner@kadt.test');
+
+    const estRes = await api()
+      .post(`${base}/establishments`)
+      .set(authed(owner))
+      .send({ name: 'Hôtel Finance', type: 'HOTEL', city: 'Abidjan', country: 'CI' });
+    expect(estRes.status).toBe(201);
+    const estId = estRes.body.data._id;
+
+    const catRes = await api()
+      .post(`${base}/accounting/expense-categories`)
+      .set(authed(owner))
+      .send({ establishmentId: estId, name: 'Énergie & Eau', kind: 'FIXED' });
+    expect(catRes.status).toBe(201);
+
+    const expRes = await api()
+      .post(`${base}/accounting/expenses`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        title: 'Facture Électricité',
+        categoryName: 'Énergie & Eau',
+        expenseType: 'FIXED_CHARGE',
+        amount: 120000,
+      });
+    expect(expRes.status).toBe(201);
+
+    const overview = await api()
+      .get(`${base}/accounting/overview?establishmentId=${estId}&period=MONTHLY`)
+      .set(authed(owner));
+    expect(overview.status).toBe(200);
+    expect(overview.body.data.stats.totalExpenses).toBe(120000);
+
+    const pdf = await api()
+      .get(`${base}/accounting/export/pdf?establishmentId=${estId}&period=MONTHLY`)
+      .set(authed(owner));
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers['content-type']).toContain('application/pdf');
+
+    const csv = await api()
+      .get(`${base}/accounting/export/excel?establishmentId=${estId}&period=MONTHLY`)
+      .set(authed(owner));
+    expect(csv.status).toBe(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+  });
 });

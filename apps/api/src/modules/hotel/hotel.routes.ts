@@ -631,5 +631,44 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.updatePurchaseOrderStatus),
   );
 
+  // ── Comptabilité & Rapports Financiers (PROMPT 13) ────────────
+  router.get(
+    '/accounting/overview',
+    requirePermission('properties.view'),
+    respond(service.getAccountingOverview),
+  );
+  router.post(
+    '/accounting/expense-categories',
+    requirePermission('properties.update'),
+    respond(service.createExpenseCategory),
+  );
+  router.delete(
+    '/accounting/expense-categories/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteExpenseCategory),
+  );
+  router.post(
+    '/accounting/expenses',
+    requirePermission('properties.create'),
+    respond(service.createExpense),
+  );
+  router.delete(
+    '/accounting/expenses/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteExpense),
+  );
+  router.get(
+    '/accounting/export/pdf',
+    requirePermission('properties.view'),
+    service.exportAccountingPdf,
+  );
+  router.get(
+    '/accounting/export/excel',
+    requirePermission('properties.view'),
+    service.exportAccountingExcel,
+  );
+
   return router;
 }
