@@ -18,6 +18,7 @@ import {
   HotelRestaurantTable,
   HotelRoom,
   HotelRoomCategory,
+  HotelServiceItem,
   HotelStockItem,
   HotelTaxSettings,
   type HotelEstablishmentStatus,
@@ -3094,4 +3095,347 @@ export async function updateRestaurantOrderStatus(req: Request, res: Response): 
   }
 
   res.locals.data = order.toObject();
+}
+
+// ─── SERVICES HÔTELIERS SUPPLÉMENTAIRES (PROMPT 9) ───────────────────────────
+
+async function appendChargeToReservationInvoice(params: {
+  organizationId: Types.ObjectId;
+  establishmentId: Types.ObjectId;
+  reservationDoc: any;
+  label: string;
+  category: 'RESTAURANT' | 'SERVICE' | 'EXTRA';
+  amount: number;
+}): Promise<Types.ObjectId> {
+  const { organizationId, establishmentId, reservationDoc, label, category, amount } = params;
+  let invoice = await HotelInvoice.findOne({
+    organizationId,
+    reservationId: reservationDoc._id,
+    status: { $nin: ['CANCELLED', 'REFUNDED'] },
+  });
+  if (!invoice) {
+    const settings = await HotelTaxSettings.findOne({ organizationId }).lean();
+    const taxRate = settings?.taxRate ?? 18;
+    const taxLabel = settings?.taxLabel ?? 'TVA';
+    const currency = settings?.currency ?? 'FCFA';
+    invoice = new HotelInvoice({
+      organizationId,
+      establishmentId: reservationDoc.establishmentId || establishmentId,
+      reservationId: reservationDoc._id,
+      guestId: reservationDoc.guestId,
+      guestName: reservationDoc.guestName,
+      guestEmail: reservationDoc.guestEmail,
+      invoiceNumber: generateInvoiceNumber(),
+      items: [],
+      subtotal: 0,
+      taxRate,
+      taxLabel,
+      taxAmount: 0,
+      extraChargesTotal: 0,
+      totalAmount: 0,
+      paidAmount: reservationDoc.depositAmount || 0,
+      balanceDue: 0,
+      currency,
+      status: 'UNPAID',
+    });
+  }
+  invoice.items.push({
+    label,
+    category,
+    quantity: 1,
+    unitPrice: amount,
+    total: amount,
+  });
+  invoice.subtotal = invoice.items.reduce((s, i) => s + (i.total || 0), 0);
+  invoice.taxAmount = Math.round((invoice.subtotal * (invoice.taxRate || 0)) / 100);
+  invoice.totalAmount = invoice.subtotal + invoice.taxAmount;
+  invoice.balanceDue = Math.max(0, invoice.totalAmount - (invoice.paidAmount || 0));
+  invoice.status =
+    invoice.paidAmount >= invoice.totalAmount && invoice.totalAmount > 0
+      ? 'PAID'
+      : invoice.paidAmount > 0
+        ? 'PARTIAL'
+        : 'UNPAID';
+  await invoice.save();
+  return invoice._id;
+}
+
+export async function getServicesOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const estIdParam = req.query.establishmentId as string | undefined;
+
+  const estFilter: Record<string, unknown> = { organizationId, status: { $ne: 'ARCHIVED' } };
+  if (estIdParam && Types.ObjectId.isValid(estIdParam)) {
+    estFilter._id = new Types.ObjectId(estIdParam);
+  }
+  const establishment = await HotelEstablishment.findOne(estFilter).sort({ createdAt: 1 }).lean();
+  const estId = establishment?._id;
+  const baseFilter: Record<string, unknown> = { organizationId, ...(estId ? { establishmentId: estId } : {}) };
+
+  const [services, bookings, activeReservations, guests] = await Promise.all([
+    HotelServiceItem.find(baseFilter).sort({ category: 1, name: 1 }).lean(),
+    HotelExtraServiceOrder.find(baseFilter).sort({ createdAt: -1 }).limit(200).lean(),
+    HotelReservation.find({
+      organizationId,
+      ...(estId ? { establishmentId: estId } : {}),
+      status: { $in: ['CHECKED_IN', 'CONFIRMED'] },
+    })
+      .select('reference guestName guestId roomNumber establishmentId')
+      .sort({ checkInDate: -1 })
+      .lean(),
+    HotelGuest.find({ organizationId }).select('firstName lastName phone email').sort({ lastName: 1 }).limit(200).lean(),
+  ]);
+
+  const activeBookings = bookings.filter((b) => b.status !== 'CANCELLED');
+  const revenueByCategoryMap = new Map<string, { category: string; revenue: number; count: number }>();
+  for (const b of activeBookings) {
+    const key = b.category || 'OTHER';
+    const cur = revenueByCategoryMap.get(key) || { category: key, revenue: 0, count: 0 };
+    cur.revenue += b.amount || 0;
+    cur.count += 1;
+    revenueByCategoryMap.set(key, cur);
+  }
+
+  const revenueByServiceMap = new Map<string, { revenue: number; bookingsCount: number }>();
+  for (const b of activeBookings) {
+    const key = b.serviceId ? b.serviceId.toString() : b.serviceName;
+    const cur = revenueByServiceMap.get(key) || { revenue: 0, bookingsCount: 0 };
+    cur.revenue += b.amount || 0;
+    cur.bookingsCount += 1;
+    revenueByServiceMap.set(key, cur);
+  }
+
+  const enrichedServices = services.map((s) => {
+    const byId = revenueByServiceMap.get(s._id.toString());
+    const byName = revenueByServiceMap.get(s.name);
+    return {
+      ...s,
+      revenue: (byId?.revenue || 0) + (byName?.revenue || 0),
+      bookingsCount: (byId?.bookingsCount || 0) + (byName?.bookingsCount || 0),
+    };
+  });
+
+  const stats = {
+    totalServices: services.length,
+    activeServices: services.filter((s) => s.available).length,
+    totalBookings: activeBookings.length,
+    totalRevenue: activeBookings.reduce((s, b) => s + (b.amount || 0), 0),
+    pendingCount: activeBookings.filter((b) => b.status === 'PENDING' || b.status === 'CONFIRMED' || b.status === 'IN_PROGRESS').length,
+  };
+
+  res.locals.data = {
+    establishment,
+    services: enrichedServices,
+    bookings,
+    activeReservations,
+    guests,
+    revenueByCategory: Array.from(revenueByCategoryMap.values()).sort((a, b) => b.revenue - a.revenue),
+    stats,
+  };
+}
+
+export async function createHotelService(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    name: string;
+    description?: string;
+    category?: string;
+    price: number;
+    durationMinutes?: number;
+    schedule?: string;
+    available?: boolean;
+    photoUrl?: string;
+    photoDataUrl?: string;
+  };
+  if (!body.name?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le nom du service est requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+
+  let photoUrl = body.photoUrl?.trim() || '';
+  let photoPublicId = '';
+  if (body.photoDataUrl && body.photoDataUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoDataUrl, { folder: 'kadt-hotel-services' });
+    photoUrl = uploaded.secureUrl;
+    photoPublicId = uploaded.publicId;
+  }
+
+  const created = await HotelServiceItem.create({
+    organizationId,
+    establishmentId: estId,
+    name: body.name.trim(),
+    description: body.description?.trim() || '',
+    category: body.category || 'OTHER',
+    price: Math.max(0, Number(body.price) || 0),
+    durationMinutes: Math.max(5, Number(body.durationMinutes) || 60),
+    schedule: body.schedule?.trim() || '08:00 - 20:00',
+    available: body.available !== false,
+    photoUrl,
+    photoPublicId,
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateHotelService(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const service = await HotelServiceItem.findOne({ _id: req.params.id, organizationId });
+  if (!service) {
+    throw new AppError('NOT_FOUND', 'Service introuvable.', 404);
+  }
+  const body = req.body as Record<string, any>;
+  if (typeof body.name === 'string' && body.name.trim()) service.name = body.name.trim();
+  if (typeof body.description === 'string') service.description = body.description.trim();
+  if (typeof body.category === 'string') service.category = body.category as any;
+  if (body.price !== undefined) service.price = Math.max(0, Number(body.price) || 0);
+  if (body.durationMinutes !== undefined) service.durationMinutes = Math.max(5, Number(body.durationMinutes) || 60);
+  if (typeof body.schedule === 'string') service.schedule = body.schedule.trim() || '08:00 - 20:00';
+  if (typeof body.available === 'boolean') service.available = body.available;
+  if (typeof body.photoDataUrl === 'string' && body.photoDataUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoDataUrl, { folder: 'kadt-hotel-services' });
+    service.photoUrl = uploaded.secureUrl;
+    service.photoPublicId = uploaded.publicId;
+  } else if (typeof body.photoUrl === 'string') {
+    service.photoUrl = body.photoUrl.trim();
+  }
+  await service.save();
+  res.locals.data = service.toObject();
+}
+
+export async function deleteHotelService(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelServiceItem.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Service introuvable.', 404);
+  }
+  if (deleted.photoPublicId) {
+    await deleteFromCloudinary(deleted.photoPublicId).catch(() => undefined);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function createServiceBooking(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    serviceId?: string;
+    serviceName?: string;
+    category?: string;
+    reservationId?: string;
+    guestId?: string;
+    guestName?: string;
+    quantity?: number;
+    unitPrice?: number;
+    bookingDate?: string;
+    bookingTime?: string;
+    chargeToInvoice?: boolean;
+    notes?: string;
+  };
+
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+
+  let serviceDoc: any = null;
+  if (body.serviceId && Types.ObjectId.isValid(body.serviceId)) {
+    serviceDoc = await HotelServiceItem.findOne({ _id: body.serviceId, organizationId });
+  }
+  const serviceName = serviceDoc?.name || body.serviceName?.trim() || 'Prestation hôtelière';
+  const category = serviceDoc?.category || body.category || 'OTHER';
+  const unitPrice = serviceDoc ? serviceDoc.price : Math.max(0, Number(body.unitPrice) || 0);
+  const quantity = Math.max(1, Number(body.quantity) || 1);
+  const amount = unitPrice * quantity;
+
+  let reservationDoc: any = null;
+  if (body.reservationId && Types.ObjectId.isValid(body.reservationId)) {
+    reservationDoc = await HotelReservation.findOne({ _id: body.reservationId, organizationId });
+  }
+
+  let guestDoc: any = null;
+  if (body.guestId && Types.ObjectId.isValid(body.guestId)) {
+    guestDoc = await HotelGuest.findOne({ _id: body.guestId, organizationId });
+  } else if (reservationDoc?.guestId) {
+    guestDoc = await HotelGuest.findOne({ _id: reservationDoc.guestId, organizationId });
+  }
+
+  const resolvedGuestName =
+    reservationDoc?.guestName ||
+    (guestDoc ? `${guestDoc.firstName} ${guestDoc.lastName}`.trim() : '') ||
+    body.guestName?.trim() ||
+    'Client';
+
+  let chargedToRoomInvoice = false;
+  let invoiceId: Types.ObjectId | undefined;
+  if (body.chargeToInvoice !== false && reservationDoc) {
+    invoiceId = await appendChargeToReservationInvoice({
+      organizationId,
+      establishmentId: estId,
+      reservationDoc,
+      label: `Service : ${serviceName} (x${quantity})`,
+      category: 'SERVICE',
+      amount,
+    });
+    chargedToRoomInvoice = true;
+  }
+
+  const created = await HotelExtraServiceOrder.create({
+    organizationId,
+    establishmentId: estId,
+    serviceId: serviceDoc?._id,
+    reservationId: reservationDoc?._id,
+    guestId: guestDoc?._id,
+    guestName: resolvedGuestName,
+    roomNumber: reservationDoc?.roomNumber || '',
+    serviceName,
+    category,
+    quantity,
+    unitPrice,
+    amount,
+    bookingDate: body.bookingDate ? new Date(body.bookingDate) : new Date(),
+    bookingTime: body.bookingTime?.trim() || '',
+    chargedToRoomInvoice,
+    invoiceId,
+    notes: body.notes?.trim() || '',
+    status: 'CONFIRMED',
+  });
+
+  await HotelActivityLog.create({
+    organizationId,
+    establishmentId: estId,
+    type: 'SERVICE',
+    title: `Prestation réservée : ${serviceName}`,
+    description: `${resolvedGuestName}${reservationDoc?.roomNumber ? ` • Ch. ${reservationDoc.roomNumber}` : ''} • ${amount.toLocaleString('fr-FR')} FCFA`,
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateServiceBookingStatus(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const booking = await HotelExtraServiceOrder.findOne({ _id: req.params.id, organizationId });
+  if (!booking) {
+    throw new AppError('NOT_FOUND', 'Réservation de prestation introuvable.', 404);
+  }
+  const { status } = req.body as {
+    status: 'PENDING' | 'CONFIRMED' | 'IN_PROGRESS' | 'COMPLETED' | 'PAID' | 'CANCELLED';
+  };
+  if (!['PENDING', 'CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'PAID', 'CANCELLED'].includes(status)) {
+    throw new AppError('VALIDATION_ERROR', 'Statut invalide.', 422);
+  }
+  booking.status = status;
+  await booking.save();
+  res.locals.data = booking.toObject();
 }

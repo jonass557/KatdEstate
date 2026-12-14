@@ -461,4 +461,44 @@ describe('Gestion des établissements hôteliers', () => {
     expect(kdsRes.status).toBe(200);
     expect(kdsRes.body.data.status).toBe('PAID');
   });
+
+  it('gère le catalogue des services hôteliers, réservations, revenus et facturation', async () => {
+    const owner = await registerHotelOwner('services-owner@kadt.test');
+
+    const estRes = await api()
+      .post(`${base}/establishments`)
+      .set(authed(owner))
+      .send({ name: 'Hôtel Spa Prestige', type: 'HOTEL', city: 'Abidjan', country: 'CI' });
+    expect(estRes.status).toBe(201);
+    const estId = estRes.body.data._id;
+
+    const srvRes = await api()
+      .post(`${base}/services/catalog`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        name: 'Massage Relaxant 60min',
+        category: 'SPA',
+        price: 25000,
+        durationMinutes: 60,
+        schedule: '09:00 - 21:00',
+      });
+    expect(srvRes.status).toBe(201);
+
+    const bookRes = await api()
+      .post(`${base}/services/bookings`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        serviceId: srvRes.body.data._id,
+        guestName: 'Awa Koné',
+        quantity: 2,
+      });
+    expect(bookRes.status).toBe(201);
+    expect(bookRes.body.data.amount).toBe(50000);
+
+    const overview = await api().get(`${base}/services/overview?establishmentId=${estId}`).set(authed(owner));
+    expect(overview.status).toBe(200);
+    expect(overview.body.data.stats.totalRevenue).toBe(50000);
+  });
 });

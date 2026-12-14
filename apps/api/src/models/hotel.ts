@@ -578,22 +578,87 @@ export const HotelRestaurantOrder =
   (models.HotelRestaurantOrder as Model<HotelRestaurantOrderDocument>) ??
   model<HotelRestaurantOrderDocument>('HotelRestaurantOrder', hotelRestaurantOrderSchema);
 
+const hotelServiceItemSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    name: { type: String, required: true, trim: true, maxlength: 140 },
+    description: { type: String, trim: true, maxlength: 1000, default: '' },
+    category: {
+      type: String,
+      enum: [
+        'SPA',
+        'LAUNDRY',
+        'POOL',
+        'TRANSPORT',
+        'AIRPORT_SHUTTLE',
+        'GYM',
+        'ROOM_SERVICE',
+        'BREAKFAST',
+        'CONFERENCE',
+        'OTHER',
+      ],
+      default: 'OTHER',
+      index: true,
+    },
+    price: { type: Number, min: 0, required: true, default: 0 },
+    currency: { type: String, default: 'FCFA' },
+    durationMinutes: { type: Number, min: 5, default: 60 },
+    schedule: { type: String, trim: true, default: '08:00 - 20:00' },
+    available: { type: Boolean, default: true },
+    photoUrl: { type: String, default: '' },
+    photoPublicId: { type: String, default: '' },
+  },
+  { timestamps: true },
+);
+
+export type HotelServiceItemDocument = InferSchemaType<typeof hotelServiceItemSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelServiceItem =
+  (models.HotelServiceItem as Model<HotelServiceItemDocument>) ??
+  model<HotelServiceItemDocument>('HotelServiceItem', hotelServiceItemSchema);
+
 const hotelExtraServiceOrderSchema = new Schema(
   {
     organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
     establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    serviceId: { type: Schema.Types.ObjectId, ref: 'HotelServiceItem' },
     reservationId: { type: Schema.Types.ObjectId, ref: 'HotelReservation' },
+    guestId: { type: Schema.Types.ObjectId, ref: 'HotelGuest' },
+    guestName: { type: String, trim: true, default: '' },
+    roomNumber: { type: String, trim: true, default: '' },
     serviceName: { type: String, required: true, trim: true },
     category: {
       type: String,
-      enum: ['SPA', 'LAUNDRY', 'SHUTTLE', 'PARKING', 'OTHER'],
+      enum: [
+        'SPA',
+        'LAUNDRY',
+        'POOL',
+        'TRANSPORT',
+        'AIRPORT_SHUTTLE',
+        'GYM',
+        'ROOM_SERVICE',
+        'BREAKFAST',
+        'CONFERENCE',
+        'SHUTTLE',
+        'PARKING',
+        'OTHER',
+      ],
       default: 'OTHER',
     },
+    quantity: { type: Number, min: 1, default: 1 },
+    unitPrice: { type: Number, min: 0, default: 0 },
     amount: { type: Number, min: 0, default: 0 },
     currency: { type: String, default: 'FCFA' },
+    bookingDate: { type: Date, default: () => new Date() },
+    bookingTime: { type: String, trim: true, default: '' },
+    chargedToRoomInvoice: { type: Boolean, default: false },
+    invoiceId: { type: Schema.Types.ObjectId, ref: 'HotelInvoice' },
+    notes: { type: String, trim: true, default: '' },
     status: {
       type: String,
-      enum: ['PENDING', 'COMPLETED', 'PAID'],
+      enum: ['PENDING', 'CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'PAID', 'CANCELLED'],
       default: 'PENDING',
     },
   },

@@ -475,5 +475,40 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.updateRestaurantOrderStatus),
   );
 
+  // ── Services Hôteliers Routes (PROMPT 9) ──────────────────────
+  router.get(
+    '/services/overview',
+    requirePermission('properties.view'),
+    respond(service.getServicesOverview),
+  );
+  router.post(
+    '/services/catalog',
+    requirePermission('properties.update'),
+    respond(service.createHotelService),
+  );
+  router.patch(
+    '/services/catalog/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateHotelService),
+  );
+  router.delete(
+    '/services/catalog/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteHotelService),
+  );
+  router.post(
+    '/services/bookings',
+    requirePermission('properties.create'),
+    respond(service.createServiceBooking),
+  );
+  router.patch(
+    '/services/bookings/:id/status',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateServiceBookingStatus),
+  );
+
   return router;
 }
