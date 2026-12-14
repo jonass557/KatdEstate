@@ -540,5 +540,39 @@ export function createHotelRouter(config: AppConfig) {
     respond(service.deleteHousekeepingTask),
   );
 
+  // ── RH, Personnel & RBAC Routes (PROMPT 11) ──────────────────
+  router.get(
+    '/hr/overview',
+    requirePermission('properties.view'),
+    respond(service.getHrOverview),
+  );
+  router.get(
+    '/hr/my-access',
+    requirePermission('properties.view'),
+    respond(service.getMyHotelAccess),
+  );
+  router.post(
+    '/hr/employees',
+    requirePermission('properties.create'),
+    respond(service.createEmployee),
+  );
+  router.patch(
+    '/hr/employees/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.updateEmployee),
+  );
+  router.delete(
+    '/hr/employees/:id',
+    requirePermission('properties.update'),
+    validateRequest(idParams, 'params'),
+    respond(service.deleteEmployee),
+  );
+  router.post(
+    '/hr/attendance',
+    requirePermission('properties.update'),
+    respond(service.recordAttendance),
+  );
+
   return router;
 }

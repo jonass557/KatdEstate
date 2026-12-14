@@ -748,3 +748,114 @@ export type HotelActivityLogDocument = InferSchemaType<typeof hotelActivityLogSc
 export const HotelActivityLog =
   (models.HotelActivityLog as Model<HotelActivityLogDocument>) ??
   model<HotelActivityLogDocument>('HotelActivityLog', hotelActivityLogSchema);
+
+const employeeShiftSubSchema = new Schema(
+  {
+    day: {
+      type: String,
+      enum: ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'],
+      required: true,
+    },
+    shiftStart: { type: String, default: '08:00' },
+    shiftEnd: { type: String, default: '17:00' },
+    isOff: { type: Boolean, default: false },
+  },
+  { _id: false },
+);
+
+const hotelEmployeeSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    establishmentIds: [{ type: Schema.Types.ObjectId, ref: 'HotelEstablishment' }],
+    firstName: { type: String, required: true, trim: true, maxlength: 80 },
+    lastName: { type: String, required: true, trim: true, maxlength: 80 },
+    email: { type: String, trim: true, lowercase: true, default: '' },
+    phone: { type: String, trim: true, default: '' },
+    photoUrl: { type: String, default: '' },
+    photoPublicId: { type: String, default: '' },
+    position: { type: String, trim: true, default: 'Employé' },
+    department: {
+      type: String,
+      enum: ['DIRECTION', 'RECEPTION', 'HOUSEKEEPING', 'RESTAURANT', 'FINANCE', 'MAINTENANCE', 'RESERVATIONS'],
+      default: 'RECEPTION',
+    },
+    role: {
+      type: String,
+      enum: [
+        'OWNER',
+        'DIRECTOR',
+        'RECEPTIONIST',
+        'ACCOUNTANT',
+        'RESERVATIONS_MANAGER',
+        'HOUSEKEEPER',
+        'RESTAURANT_MANAGER',
+        'WAITER',
+        'CHEF',
+        'TECHNICIAN',
+      ],
+      default: 'RECEPTIONIST',
+      index: true,
+    },
+    permissions: { type: [String], default: [] },
+    userAccountEmail: { type: String, trim: true, lowercase: true, default: '' },
+    weeklySchedule: { type: [employeeShiftSubSchema], default: [] },
+    salary: { type: Number, min: 0, default: 0 },
+    hireDate: { type: Date, default: () => new Date() },
+    status: {
+      type: String,
+      enum: ['ACTIVE', 'INACTIVE', 'ON_LEAVE'],
+      default: 'ACTIVE',
+      index: true,
+    },
+    activityLog: {
+      type: [
+        new Schema(
+          {
+            action: { type: String, required: true, trim: true },
+            details: { type: String, trim: true, default: '' },
+            at: { type: Date, default: () => new Date() },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
+  },
+  { timestamps: true },
+);
+
+export type HotelEmployeeDocument = InferSchemaType<typeof hotelEmployeeSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelEmployee =
+  (models.HotelEmployee as Model<HotelEmployeeDocument>) ??
+  model<HotelEmployeeDocument>('HotelEmployee', hotelEmployeeSchema);
+
+const hotelAttendanceSchema = new Schema(
+  {
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+    establishmentId: { type: Schema.Types.ObjectId, ref: 'HotelEstablishment', required: true, index: true },
+    employeeId: { type: Schema.Types.ObjectId, ref: 'HotelEmployee', required: true, index: true },
+    employeeName: { type: String, required: true, trim: true },
+    date: { type: String, required: true, index: true },
+    status: {
+      type: String,
+      enum: ['PRESENT', 'ABSENT', 'LATE', 'LEAVE'],
+      default: 'PRESENT',
+    },
+    checkInTime: { type: String, trim: true, default: '' },
+    checkOutTime: { type: String, trim: true, default: '' },
+    absenceReason: { type: String, trim: true, default: '' },
+  },
+  { timestamps: true },
+);
+
+hotelAttendanceSchema.index({ employeeId: 1, date: 1 }, { unique: true });
+
+export type HotelAttendanceDocument = InferSchemaType<typeof hotelAttendanceSchema> & {
+  _id: Types.ObjectId;
+};
+export const HotelAttendance =
+  (models.HotelAttendance as Model<HotelAttendanceDocument>) ??
+  model<HotelAttendanceDocument>('HotelAttendance', hotelAttendanceSchema);

@@ -548,4 +548,45 @@ describe('Gestion des établissements hôteliers', () => {
     expect(doneRes.status).toBe(200);
     expect(doneRes.body.data.roomStatus).toBe('AVAILABLE');
   });
+
+  it('gère les employés RH, les rôles RBAC, les présences et la désactivation de compte', async () => {
+    const owner = await registerHotelOwner('hr-owner@kadt.test');
+
+    const estRes = await api()
+      .post(`${base}/establishments`)
+      .set(authed(owner))
+      .send({ name: 'Hôtel Azur', type: 'HOTEL', city: 'Abidjan', country: 'CI' });
+    expect(estRes.status).toBe(201);
+    const estId = estRes.body.data._id;
+
+    const empRes = await api()
+      .post(`${base}/hr/employees`)
+      .set(authed(owner))
+      .send({
+        establishmentId: estId,
+        firstName: 'Kouassi',
+        lastName: 'Yao',
+        email: 'kouassi@azur.test',
+        position: 'Chef de réception',
+        department: 'RECEPTION',
+        role: 'RECEPTIONIST',
+      });
+    expect(empRes.status).toBe(201);
+    const empId = empRes.body.data._id;
+    expect(empRes.body.data.permissions).toContain('reception.manage');
+
+    const attRes = await api()
+      .post(`${base}/hr/attendance`)
+      .set(authed(owner))
+      .send({ employeeId: empId, status: 'PRESENT', checkInTime: '08:00' });
+    expect(attRes.status).toBe(200);
+    expect(attRes.body.data.status).toBe('PRESENT');
+
+    const disableRes = await api()
+      .patch(`${base}/hr/employees/${empId}`)
+      .set(authed(owner))
+      .send({ status: 'INACTIVE' });
+    expect(disableRes.status).toBe(200);
+    expect(disableRes.body.data.status).toBe('INACTIVE');
+  });
 });

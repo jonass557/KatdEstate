@@ -5,6 +5,8 @@ import { deleteFromCloudinary, uploadToCloudinary } from '../../common/cloudinar
 import { renderPdf } from '../../common/pdf.js';
 import {
   HotelActivityLog,
+  HotelAttendance,
+  HotelEmployee,
   HotelEstablishment,
   HotelExtraServiceOrder,
   HotelGuest,
@@ -3761,4 +3763,334 @@ export async function deleteHousekeepingTask(req: Request, res: Response): Promi
   }
   await syncRoomStatusAfterHousekeeping(organizationId, deleted.roomId);
   res.locals.data = { deleted: true, id: req.params.id };
+}
+
+// ─── RH, PERSONNEL & RBAC GRANULAIRE (PROMPT 11) ─────────────────────────────
+
+const HOTEL_RBAC_PRESETS: Record<string, string[]> = {
+  OWNER: [
+    'dashboard.view',
+    'establishments.manage',
+    'rooms.manage',
+    'reservations.manage',
+    'guests.manage',
+    'reception.manage',
+    'billing.manage',
+    'restaurant.manage',
+    'services.manage',
+    'housekeeping.manage',
+    'hr.manage',
+    'stocks.manage',
+    'accounting.view',
+  ],
+  DIRECTOR: [
+    'dashboard.view',
+    'establishments.manage',
+    'rooms.manage',
+    'reservations.manage',
+    'guests.manage',
+    'reception.manage',
+    'billing.manage',
+    'restaurant.manage',
+    'services.manage',
+    'housekeeping.manage',
+    'hr.manage',
+    'stocks.manage',
+    'accounting.view',
+  ],
+  RECEPTIONIST: ['dashboard.view', 'rooms.manage', 'reservations.manage', 'guests.manage', 'reception.manage', 'services.manage'],
+  ACCOUNTANT: ['dashboard.view', 'billing.manage', 'accounting.view'],
+  RESERVATIONS_MANAGER: ['dashboard.view', 'rooms.manage', 'reservations.manage', 'guests.manage'],
+  HOUSEKEEPER: ['housekeeping.manage', 'rooms.manage'],
+  RESTAURANT_MANAGER: ['restaurant.manage', 'stocks.manage', 'billing.manage'],
+  WAITER: ['restaurant.manage'],
+  CHEF: ['restaurant.manage', 'stocks.manage'],
+  TECHNICIAN: ['housekeeping.manage', 'rooms.manage'],
+};
+
+const DEFAULT_WEEKLY_SCHEDULE = [
+  { day: 'MON', shiftStart: '08:00', shiftEnd: '17:00', isOff: false },
+  { day: 'TUE', shiftStart: '08:00', shiftEnd: '17:00', isOff: false },
+  { day: 'WED', shiftStart: '08:00', shiftEnd: '17:00', isOff: false },
+  { day: 'THU', shiftStart: '08:00', shiftEnd: '17:00', isOff: false },
+  { day: 'FRI', shiftStart: '08:00', shiftEnd: '17:00', isOff: false },
+  { day: 'SAT', shiftStart: '09:00', shiftEnd: '14:00', isOff: false },
+  { day: 'SUN', shiftStart: '00:00', shiftEnd: '00:00', isOff: true },
+] as const;
+
+export async function getHrOverview(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const estIdParam = req.query.establishmentId as string | undefined;
+  const dateParam = (req.query.date as string | undefined) || new Date().toISOString().slice(0, 10);
+
+  const establishments = await HotelEstablishment.find({ organizationId, status: { $ne: 'ARCHIVED' } })
+    .select('name city')
+    .sort({ createdAt: 1 })
+    .lean();
+  const estId =
+    estIdParam && Types.ObjectId.isValid(estIdParam)
+      ? new Types.ObjectId(estIdParam)
+      : establishments[0]?._id;
+  const establishment = establishments.find((e) => e._id.toString() === estId?.toString()) || establishments[0] || null;
+
+  const baseFilter: Record<string, unknown> = { organizationId };
+  if (estId) {
+    baseFilter.$or = [{ establishmentId: estId }, { establishmentIds: estId }];
+  }
+
+  const [employees, attendances] = await Promise.all([
+    HotelEmployee.find(baseFilter).sort({ lastName: 1, firstName: 1 }).lean(),
+    HotelAttendance.find({ organizationId, date: dateParam }).sort({ createdAt: -1 }).lean(),
+  ]);
+
+  const stats = {
+    totalEmployees: employees.length,
+    activeCount: employees.filter((e) => e.status === 'ACTIVE').length,
+    inactiveCount: employees.filter((e) => e.status === 'INACTIVE').length,
+    onLeaveCount: employees.filter((e) => e.status === 'ON_LEAVE').length,
+    presentTodayCount: attendances.filter((a) => a.status === 'PRESENT' || a.status === 'LATE').length,
+    absentTodayCount: attendances.filter((a) => a.status === 'ABSENT' || a.status === 'LEAVE').length,
+  };
+
+  res.locals.data = {
+    establishment,
+    establishments,
+    employees,
+    attendances,
+    rolePresets: HOTEL_RBAC_PRESETS,
+    stats,
+  };
+}
+
+export async function createEmployee(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    establishmentId?: string;
+    establishmentIds?: string[];
+    firstName: string;
+    lastName: string;
+    email?: string;
+    phone?: string;
+    position?: string;
+    department?: string;
+    role?: string;
+    permissions?: string[];
+    userAccountEmail?: string;
+    weeklySchedule?: Array<{ day: string; shiftStart: string; shiftEnd: string; isOff: boolean }>;
+    salary?: number;
+    photoDataUrl?: string;
+  };
+
+  if (!body.firstName?.trim() || !body.lastName?.trim()) {
+    throw new AppError('VALIDATION_ERROR', 'Le prénom et le nom sont requis.', 422);
+  }
+  const estId =
+    body.establishmentId && Types.ObjectId.isValid(body.establishmentId)
+      ? new Types.ObjectId(body.establishmentId)
+      : (await HotelEstablishment.findOne({ organizationId }).sort({ createdAt: 1 }))?._id;
+  if (!estId) {
+    throw new AppError('NOT_FOUND', 'Aucun établissement hôtelier trouvé.', 404);
+  }
+
+  const establishmentIds = (body.establishmentIds || [estId.toString()])
+    .filter((id) => Types.ObjectId.isValid(id))
+    .map((id) => new Types.ObjectId(id));
+  if (establishmentIds.length === 0) establishmentIds.push(estId);
+
+  let photoUrl = '';
+  let photoPublicId = '';
+  if (body.photoDataUrl && body.photoDataUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoDataUrl, { folder: 'kadt-hotel-staff' });
+    photoUrl = uploaded.secureUrl;
+    photoPublicId = uploaded.publicId;
+  }
+
+  const role = body.role && HOTEL_RBAC_PRESETS[body.role] ? body.role : 'RECEPTIONIST';
+  const permissions =
+    Array.isArray(body.permissions) && body.permissions.length > 0
+      ? body.permissions
+      : HOTEL_RBAC_PRESETS[role] || [];
+
+  const created = await HotelEmployee.create({
+    organizationId,
+    establishmentId: estId,
+    establishmentIds,
+    firstName: body.firstName.trim(),
+    lastName: body.lastName.trim(),
+    email: body.email?.trim().toLowerCase() || '',
+    phone: body.phone?.trim() || '',
+    photoUrl,
+    photoPublicId,
+    position: body.position?.trim() || 'Employé',
+    department: body.department || 'RECEPTION',
+    role,
+    permissions,
+    userAccountEmail: body.userAccountEmail?.trim().toLowerCase() || body.email?.trim().toLowerCase() || '',
+    weeklySchedule:
+      Array.isArray(body.weeklySchedule) && body.weeklySchedule.length > 0
+        ? body.weeklySchedule
+        : DEFAULT_WEEKLY_SCHEDULE,
+    salary: Math.max(0, Number(body.salary) || 0),
+    status: 'ACTIVE',
+    activityLog: [
+      {
+        action: 'Profil employé créé',
+        details: `Rôle ${role} • Département ${body.department || 'RECEPTION'}`,
+        at: new Date(),
+      },
+    ],
+  });
+
+  res.status(201);
+  res.locals.data = created.toObject();
+}
+
+export async function updateEmployee(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const employee = await HotelEmployee.findOne({ _id: req.params.id, organizationId });
+  if (!employee) {
+    throw new AppError('NOT_FOUND', 'Employé introuvable.', 404);
+  }
+  const body = req.body as Record<string, any>;
+
+  if (typeof body.firstName === 'string' && body.firstName.trim()) employee.firstName = body.firstName.trim();
+  if (typeof body.lastName === 'string' && body.lastName.trim()) employee.lastName = body.lastName.trim();
+  if (typeof body.email === 'string') employee.email = body.email.trim().toLowerCase();
+  if (typeof body.phone === 'string') employee.phone = body.phone.trim();
+  if (typeof body.position === 'string') employee.position = body.position.trim();
+  if (typeof body.department === 'string') employee.department = body.department as any;
+  if (typeof body.userAccountEmail === 'string') {
+    employee.userAccountEmail = body.userAccountEmail.trim().toLowerCase();
+  }
+  if (body.salary !== undefined) employee.salary = Math.max(0, Number(body.salary) || 0);
+  if (Array.isArray(body.establishmentIds)) {
+    employee.establishmentIds = body.establishmentIds
+      .filter((id: string) => Types.ObjectId.isValid(id))
+      .map((id: string) => new Types.ObjectId(id));
+  }
+  if (typeof body.role === 'string' && HOTEL_RBAC_PRESETS[body.role]) {
+    employee.role = body.role as any;
+    if (!Array.isArray(body.permissions)) {
+      employee.permissions = HOTEL_RBAC_PRESETS[body.role];
+    }
+  }
+  if (Array.isArray(body.permissions)) {
+    employee.permissions = body.permissions;
+  }
+  if (Array.isArray(body.weeklySchedule)) {
+    employee.set('weeklySchedule', body.weeklySchedule);
+  }
+  if (['ACTIVE', 'INACTIVE', 'ON_LEAVE'].includes(body.status)) {
+    const prev = employee.status;
+    employee.status = body.status;
+    if (prev !== body.status) {
+      employee.activityLog.push({
+        action: body.status === 'INACTIVE' ? 'Compte désactivé' : `Statut → ${body.status}`,
+        details: '',
+        at: new Date(),
+      });
+    }
+  }
+  if (typeof body.photoDataUrl === 'string' && body.photoDataUrl.startsWith('data:image/')) {
+    const uploaded = await uploadToCloudinary(body.photoDataUrl, { folder: 'kadt-hotel-staff' });
+    employee.photoUrl = uploaded.secureUrl;
+    employee.photoPublicId = uploaded.publicId;
+  }
+
+  employee.activityLog.push({
+    action: 'Profil mis à jour',
+    details: `Rôle : ${employee.role}`,
+    at: new Date(),
+  });
+  await employee.save();
+  res.locals.data = employee.toObject();
+}
+
+export async function deleteEmployee(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const deleted = await HotelEmployee.findOneAndDelete({ _id: req.params.id, organizationId });
+  if (!deleted) {
+    throw new AppError('NOT_FOUND', 'Employé introuvable.', 404);
+  }
+  if (deleted.photoPublicId) {
+    await deleteFromCloudinary(deleted.photoPublicId).catch(() => undefined);
+  }
+  res.locals.data = { deleted: true, id: req.params.id };
+}
+
+export async function recordAttendance(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const body = req.body as {
+    employeeId: string;
+    date?: string;
+    status: 'PRESENT' | 'ABSENT' | 'LATE' | 'LEAVE';
+    checkInTime?: string;
+    checkOutTime?: string;
+    absenceReason?: string;
+  };
+  if (!body.employeeId || !Types.ObjectId.isValid(body.employeeId)) {
+    throw new AppError('VALIDATION_ERROR', 'Employé invalide.', 422);
+  }
+  const employee = await HotelEmployee.findOne({ _id: body.employeeId, organizationId });
+  if (!employee) {
+    throw new AppError('NOT_FOUND', 'Employé introuvable.', 404);
+  }
+  const date = body.date || new Date().toISOString().slice(0, 10);
+  const record = await HotelAttendance.findOneAndUpdate(
+    { employeeId: employee._id, date },
+    {
+      $set: {
+        organizationId,
+        establishmentId: employee.establishmentId,
+        employeeId: employee._id,
+        employeeName: `${employee.firstName} ${employee.lastName}`,
+        date,
+        status: body.status || 'PRESENT',
+        checkInTime: body.checkInTime?.trim() || '',
+        checkOutTime: body.checkOutTime?.trim() || '',
+        absenceReason: body.absenceReason?.trim() || '',
+      },
+    },
+    { upsert: true, new: true },
+  );
+
+  employee.activityLog.push({
+    action: `Pointage (${date}) : ${body.status}`,
+    details: body.absenceReason || body.checkInTime || '',
+    at: new Date(),
+  });
+  await employee.save();
+
+  res.locals.data = record.toObject();
+}
+
+export async function getMyHotelAccess(req: Request, res: Response): Promise<void> {
+  const organizationId = new Types.ObjectId(req.organizationContext!.organizationId);
+  const userEmail = ((req as any).user?.email || '').toLowerCase();
+  const emp = userEmail
+    ? await HotelEmployee.findOne({
+        organizationId,
+        $or: [{ userAccountEmail: userEmail }, { email: userEmail }],
+      }).lean()
+    : null;
+
+  if (!emp) {
+    res.locals.data = {
+      isEmployeeProfile: false,
+      role: 'OWNER',
+      permissions: HOTEL_RBAC_PRESETS.OWNER,
+      establishmentIds: [],
+      status: 'ACTIVE',
+    };
+    return;
+  }
+
+  res.locals.data = {
+    isEmployeeProfile: true,
+    employeeId: emp._id,
+    role: emp.role,
+    permissions: emp.status === 'ACTIVE' ? emp.permissions : [],
+    establishmentIds: emp.establishmentIds.map((id) => id.toString()),
+    status: emp.status,
+  };
 }
